@@ -14,3 +14,5 @@ einops>=0.7
 # transcribes the reference recording
 faster-whisper>=1.1,<2
 huggingface_hub>=0.34,<1
+# Russian stress and the letter "ё" (bot/stress.py)
+ruaccent>=1.6,<2

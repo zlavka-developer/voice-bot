@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 log = logging.getLogger("tts-worker")
@@ -35,6 +36,7 @@ _model: Any = None
 _whisper_dir: str = ""
 _threads: int = 0
 _whisper: Any = None
+_accentuator: Any = None     # Russian stress helper; None = disabled
 _voice_cache: dict[tuple[str, float], dict] = {}
 
 
@@ -53,9 +55,9 @@ def _rss_mb() -> int:
     return -1
 
 
-def init(model_dir: str, whisper_dir: str, threads: int) -> None:
+def init(model_dir: str, whisper_dir: str, threads: int, stress_dir: str = "") -> None:
     """Process-pool initializer: load the model once per worker process."""
-    global _model, _whisper_dir, _threads
+    global _model, _whisper_dir, _threads, _accentuator
     import sys
     import warnings
 
@@ -74,6 +76,10 @@ def init(model_dir: str, whisper_dir: str, threads: int) -> None:
         torch.set_num_threads(threads)
     _threads = torch.get_num_threads()
     _whisper_dir = whisper_dir
+    if stress_dir:
+        from .stress import Accentuator
+
+        _accentuator = Accentuator(Path(stress_dir))
 
     started = time.time()
     from qwen_tts import Qwen3TTSModel
@@ -340,11 +346,14 @@ def synthesize_batch(
     settings = PauseSettings(**pauses) if pauses else None
     kinds = pause_kinds or [""] * len(texts)
     started = time.time()
+    # What the model is given to read: for Russian, the text respelled so that stress sounds
+    # right (see stress.py). All checks and pauses still use the original text.
+    spoken = [_accentuator.mark(t) for t in texts] if _accentuator is not None and language == "ru" else texts
     results: list[dict] = []
     added = 0.0
     with torch.inference_mode():
-        codes = _generate(texts, voice, lang, True, temperature)
-        for text, code, out, kind in zip(texts, codes, out_wavs, kinds):
+        codes = _generate(spoken, voice, lang, True, temperature)
+        for text, say, code, out, kind in zip(texts, spoken, codes, out_wavs, kinds):
             attempts = 1
             best = _attempt(text, code, voice, True, language, settings is not None)
             for icl in (True, False):
@@ -354,7 +363,7 @@ def synthesize_batch(
                 log.warning("Unit failed checks (frames=%d, sim=%.2f, words=%.2f) — retrying (%s)",
                             best["frames"], best["sim"], best["ratio"],
                             "same mode" if icl else "voice-embedding-only mode")
-                retry = _attempt(text, _generate([text], voice, lang, icl, temperature)[0], voice, icl,
+                retry = _attempt(text, _generate([say], voice, lang, icl, temperature)[0], voice, icl,
                                  language, settings is not None)
                 if retry["ok"] or best["wav"] is None or retry["ratio"] > best["ratio"]:
                     best = retry

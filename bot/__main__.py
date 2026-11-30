@@ -42,6 +42,7 @@ def build_engine(settings: Settings) -> VoiceEngine:
         idle_unload_seconds=settings.idle_unload_minutes * 60,
         temperature=settings.temperature,
         pauses=pause_settings(settings),
+        fix_stress=settings.fix_stress,
     )
 
 

@@ -13,6 +13,13 @@ class ConfigError(RuntimeError):
     pass
 
 
+def _get_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on", "да"}
+
+
 def _get_int(name: str, default: int) -> int:
     raw = os.getenv(name)
     if raw is None or raw.strip() == "":
@@ -65,6 +72,8 @@ class Settings:
     # "audio" = mp3 file with a player, "voice" = Telegram voice message (ogg/opus).
     send_as: str = "audio"
     speed: float = 1.0
+    # Russian texts: restore "ё" and make unstressed "о" sound right (see bot/stress.py).
+    fix_stress: bool = True
     # Minimum pauses at punctuation, in milliseconds (all three 0 = leave pacing to the model).
     pause_comma_ms: int = 240
     pause_sentence_ms: int = 500
@@ -109,6 +118,7 @@ class Settings:
             min_sample_seconds=_get_int("MIN_SAMPLE_SECONDS", 5),
             send_as=send_as,
             speed=_get_float("VOICE_SPEED", 1.0),
+            fix_stress=_get_bool("FIX_STRESS", True),
             pause_comma_ms=_get_int("PAUSE_COMMA_MS", 240),
             pause_sentence_ms=_get_int("PAUSE_SENTENCE_MS", 500),
             pause_paragraph_ms=_get_int("PAUSE_PARAGRAPH_MS", 900),

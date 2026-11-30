@@ -48,6 +48,7 @@ def make_harness(tmp_path: Path) -> tuple[Harness, Settings]:
     engine = build_engine(settings)
     engine.tts_dir = MODELS_DIR / "qwen3-tts-0.6b"      # use the already-downloaded models
     engine.whisper_dir = MODELS_DIR / "whisper-small"
+    engine.stress_dir = MODELS_DIR / "ruaccent"         # downloaded there on first use
     engine.model_ready = lambda: True                   # type: ignore[method-assign]
     return Harness(settings, engine), settings
 

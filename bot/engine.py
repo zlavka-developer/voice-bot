@@ -89,11 +89,14 @@ class VoiceEngine:
         idle_unload_seconds: int = 600,
         temperature: float = 0.9,
         pauses: PauseSettings | None = PauseSettings(),
+        fix_stress: bool = True,
     ):
         self.voices_dir = voices_dir
         self.models_dir = models_dir
         self.tts_dir = models_dir / "qwen3-tts-0.6b"
         self.whisper_dir = models_dir / "whisper-small"
+        # Russian stress helper (RUAccent); its files are fetched by the worker on first use.
+        self.stress_dir = models_dir / "ruaccent" if fix_stress else None
         self.language = language
         self.threads = threads or effective_cpus()
         self.batch_size = max(1, batch_size)
@@ -177,7 +180,8 @@ class VoiceEngine:
                 max_workers=1,
                 mp_context=multiprocessing.get_context("spawn"),
                 initializer=qwen_worker.init,
-                initargs=(str(self.tts_dir), str(self.whisper_dir), self.threads),
+                initargs=(str(self.tts_dir), str(self.whisper_dir), self.threads,
+                          str(self.stress_dir) if self.stress_dir else ""),
             )
         return self._executor
 
