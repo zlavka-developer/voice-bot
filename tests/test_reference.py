@@ -84,3 +84,15 @@ def test_frame_sanity_limits() -> None:
 
 def test_effective_cpus_is_positive() -> None:
     assert effective_cpus() >= 1
+
+
+def test_time_estimate_learns_from_measurements(tmp_path) -> None:
+    from bot.engine import VoiceEngine
+
+    engine = VoiceEngine(voices_dir=tmp_path / "v", models_dir=tmp_path / "m")
+    short, long = "Привет, как дела?", "Это предложение. " * 60
+    assert engine.estimate_seconds(short) < 10
+    before = engine.estimate_seconds(long)
+    engine._sec_per_char[True] = 0.03          # as if batched generation turned out twice as fast
+    assert engine.estimate_seconds(long) < before
+    assert engine.estimate_seconds(short) < 10  # single-chunk estimate is tracked separately

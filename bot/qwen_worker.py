@@ -55,12 +55,19 @@ def _rss_mb() -> int:
 def init(model_dir: str, whisper_dir: str, threads: int) -> None:
     """Process-pool initializer: load the model once per worker process."""
     global _model, _whisper_dir, _threads
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    import sys
     import warnings
 
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stdout
+    )
     warnings.filterwarnings("ignore")
-    logging.getLogger("sox").setLevel(logging.ERROR)
+    for noisy in ("sox", "qwen_tts", "faster_whisper"):
+        logging.getLogger(noisy).setLevel(logging.ERROR)
     import torch
+    import transformers
+
+    transformers.logging.set_verbosity_error()
 
     if threads > 0:
         torch.set_num_threads(threads)

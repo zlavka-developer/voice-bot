@@ -112,7 +112,7 @@ def _wait_note(loaded: bool, queue_length: int) -> str:
     if queue_length > 0:
         notes.append(f"⏳ Сейчас в очереди: {queue_length}. Дождусь своей очереди.")
     if not loaded:
-        notes.append("🧠 Загружаю нейросеть — первый запрос после перерыва дольше на ~1 минуту.")
+        notes.append("🧠 Загружаю нейросеть — первый запрос после перерыва немного дольше.")
     return ("\n\n" + "\n".join(notes)) if notes else ""
 
 
@@ -123,15 +123,14 @@ def cloning(loaded: bool, queue_length: int) -> str:
     )
 
 
-def _eta(length: int) -> str:
-    seconds = max(10, length // 8)  # ~8 characters per second on a typical CPU server
-    if seconds < 60:
-        return f"~{round(seconds, -1) or 10} сек"
-    return f"~{round(seconds / 60)} мин"
+def _eta(seconds: float) -> str:
+    if seconds < 50:
+        return f"~{max(10, round(seconds / 10) * 10)} сек"
+    return f"~{max(1, round(seconds / 60))} мин"
 
 
-def generating(length: int, loaded: bool, queue_length: int) -> str:
-    return f"🗣 Озвучиваю {length} символов… Примерно {_eta(length)}." + _wait_note(loaded, queue_length)
+def generating(length: int, seconds: float, loaded: bool, queue_length: int) -> str:
+    return f"🗣 Озвучиваю {length} символов… Примерно {_eta(seconds)}." + _wait_note(loaded, queue_length)
 
 
 def progress(length: int, done: int, total: int) -> str:

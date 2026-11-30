@@ -109,6 +109,9 @@ class FakeEngine:
     def has_voice(self, user_id: int) -> bool:
         return user_id in self.voices
 
+    def estimate_seconds(self, text: str) -> float:
+        return 3.0 + len(text) * 0.06
+
     def delete_voice(self, user_id: int) -> bool:
         return self.voices.pop(user_id, None) is not None
 

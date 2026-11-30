@@ -341,7 +341,9 @@ async def on_text(
     bot_state.busy.add(user_id)
     workdir = Path(tempfile.mkdtemp(prefix=f"voicebot-tts-{user_id}-"))
     try:
-        status = await message.reply(texts.generating(len(text), engine.loaded, engine.queue_length))
+        status = await message.reply(
+            texts.generating(len(text), engine.estimate_seconds(text), engine.loaded, engine.queue_length)
+        )
         voice_message = settings.send_as == "voice"
         action = "record_voice" if voice_message else "upload_document"
         try:

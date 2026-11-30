@@ -139,6 +139,11 @@ class VoiceEngine:
         self.idle_unload_seconds = idle_unload_seconds
         self.temperature = temperature
 
+        # Measured generation speed (seconds per character), refined after every request and
+        # used only for the "about N minutes" estimate. One chunk alone is slower per character
+        # than several chunks generated together.
+        self._sec_per_char = {False: 0.12, True: 0.06}   # key: was the text batched?
+
         self._executor: ProcessPoolExecutor | None = None
         self._lock = asyncio.Lock()
         self._waiting = 0
@@ -284,6 +289,11 @@ class VoiceEngine:
         except Exception:
             log.exception("Benchmark failed")
 
+    def estimate_seconds(self, text: str) -> float:
+        """Rough time to voice ``text`` (excluding queue and model loading)."""
+        batched = len(split_text(text, self.language_for(text))) > 1
+        return 3.0 + len(text) * self._sec_per_char[batched]
+
     def language_for(self, text: str) -> str:
         if self.language in SUPPORTED_LANGUAGES:
             return self.language
@@ -304,6 +314,7 @@ class VoiceEngine:
         async with self._job():
             chunks = split_text(text, language)
             files = [workdir / f"chunk{i:04d}.wav" for i in range(1, len(chunks) + 1)]
+            was_loaded, started = self.loaded, time.monotonic()
             for start in range(0, len(chunks), self.batch_size):
                 if on_progress:
                     await on_progress(start, len(chunks))
@@ -318,4 +329,8 @@ class VoiceEngine:
                 )
             if on_progress:
                 await on_progress(len(chunks), len(chunks))
+            if was_loaded and len(text) >= 20:      # don't learn from runs that include model loading
+                measured = (time.monotonic() - started) / len(text)
+                key = len(chunks) > 1
+                self._sec_per_char[key] = 0.5 * self._sec_per_char[key] + 0.5 * measured
             return files
