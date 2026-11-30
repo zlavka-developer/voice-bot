@@ -12,8 +12,9 @@ from typing import Any
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import BotCommand
+from aiogram.types import BotCommand, BotCommandScopeChat
 
+from .access import AccessStore
 from .config import ConfigError, Settings
 from .engine import VoiceEngine, effective_cpus
 from .pauses import PauseSettings
@@ -45,10 +46,13 @@ def build_engine(settings: Settings) -> VoiceEngine:
 
 
 def build_dispatcher(settings: Settings, engine: Any) -> Dispatcher:
-    dp = Dispatcher(settings=settings, engine=engine, bot_state=BotState())
-    access = AccessMiddleware(settings)
-    dp.message.outer_middleware(access)
-    dp.callback_query.outer_middleware(access)
+    access = AccessStore(
+        settings.data_dir / "access.json", owners=settings.allowed_user_ids, admins=settings.admin_user_ids
+    )
+    dp = Dispatcher(settings=settings, engine=engine, bot_state=BotState(), access=access)
+    middleware = AccessMiddleware(access)
+    dp.message.outer_middleware(middleware)
+    dp.callback_query.outer_middleware(middleware)
     dp.include_router(create_router())
     return dp
 
@@ -111,13 +115,21 @@ async def main() -> None:
     bot = Bot(settings.telegram_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = build_dispatcher(settings, engine)
 
-    await bot.set_my_commands(
-        [
-            BotCommand(command="start", description="Как пользоваться"),
-            BotCommand(command="voice", description="Есть ли сохранённый голос"),
-            BotCommand(command="delete", description="Удалить мой голос"),
-        ]
-    )
+    commands = [
+        BotCommand(command="start", description="Как пользоваться"),
+        BotCommand(command="voice", description="Есть ли сохранённый голос"),
+        BotCommand(command="delete", description="Удалить мой голос"),
+    ]
+    await bot.set_my_commands(commands)
+    access: AccessStore = dp["access"]
+    for admin_id in access.admins:      # the owner also sees the access-management command in the menu
+        try:
+            await bot.set_my_commands(
+                commands + [BotCommand(command="users", description="Кто может пользоваться ботом")],
+                scope=BotCommandScopeChat(chat_id=admin_id),
+            )
+        except Exception as exc:  # noqa: BLE001 — e.g. the owner has not opened the bot yet
+            log.warning("Could not set the owner menu for %s: %s", admin_id, exc)
     me = await bot.get_me()
     log.info("Bot @%s started (Qwen3-TTS, data in %s, max %d chars)", me.username, settings.data_dir, settings.max_text_chars)
     try:

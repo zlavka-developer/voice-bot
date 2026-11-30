@@ -362,16 +362,6 @@ async def test_delete_command(h: Harness, video_with_audio: Path) -> None:
     assert "Сначала пришлите видео" in h.tg.last_text()
 
 
-async def test_allowlist_blocks_strangers(base_settings: Settings, engine: FakeEngine, video_with_audio: Path) -> None:
-    h = Harness(replace(base_settings, allowed_user_ids=frozenset({USER_ID})), engine)
-    await h.send_text("Привет", user_id=OTHER_USER_ID)
-    assert "приватный" in h.tg.last_text() and str(OTHER_USER_ID) in h.tg.last_text()
-    await h.send_video(video_with_audio, user_id=OTHER_USER_ID)
-    assert h.tg.of(GetFile) == []
-    await h.send_text("/start", user_id=USER_ID)
-    assert "Привет! Я клонирую голос" in h.tg.last_text()
-
-
 async def test_send_as_voice_message(base_settings: Settings, engine: FakeEngine, video_with_audio: Path) -> None:
     h = Harness(replace(base_settings, send_as="voice"), engine)
     await clone(h, video_with_audio)

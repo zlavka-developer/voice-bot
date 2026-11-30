@@ -28,12 +28,84 @@ def start(max_chars: int, max_sample_seconds: int) -> str:
     )
 
 
-def no_access(user_id: int | None) -> str:
-    return (
-        "⛔️ Этот бот приватный.\n"
-        f"Ваш Telegram ID: <code>{user_id}</code> — отправьте его владельцу бота, "
-        "чтобы он добавил вас в ALLOWED_USER_IDS."
-    )
+# --------------------------------------------------------------------------- access
+
+
+def _who(user_id: int, name: str = "", username: str = "") -> str:
+    from html import escape
+
+    label = f"<b>{escape(name)}</b>" if name else "Пользователь"
+    if username:
+        label += f" (@{escape(username)})"
+    return f"{label}, ID <code>{user_id}</code>"
+
+
+OWNER_HINT = (
+    "\n\n👑 <b>Вы владелец бота.</b> Когда боту напишет новый человек, я пришлю вам заявку "
+    "с кнопками «Разрешить» / «Отклонить».\n"
+    "/users — кто имеет доступ (там же можно убрать человека)."
+)
+ACCESS_REQUESTED = (
+    "⛔️ Этот бот приватный.\n"
+    "Я отправил владельцу заявку на доступ — напишу вам, как только он ответит."
+)
+ACCESS_PENDING = "⏳ Заявка уже у владельца бота. Я напишу, когда он ответит."
+ACCESS_GRANTED_USER = "✅ Владелец открыл вам доступ! Отправьте /start, чтобы начать."
+ACCESS_REMOVED_USER = "Владелец бота закрыл вам доступ."
+ACCESS_ALLOW = "✅ Разрешить"
+ACCESS_DENY = "🚫 Отклонить"
+ADMIN_ONLY = "Эта команда доступна только владельцу бота."
+ADMIN_USAGE_ADD = "Напишите ID после команды, например: <code>/add 123456789</code>"
+ADMIN_USAGE_REMOVE = "Напишите ID после команды, например: <code>/remove 123456789</code>"
+ADMIN_OPEN_BOT = (
+    "Сейчас бот открыт для всех: в настройках не задан владелец (ALLOWED_USER_IDS). "
+    "Задайте его, чтобы управлять доступом."
+)
+
+
+def admin_request(user_id: int, name: str, username: str) -> str:
+    return f"🙋 Новый человек просит доступ к боту:\n{_who(user_id, name, username)}"
+
+
+def admin_granted(user_id: int, name: str = "", username: str = "") -> str:
+    return f"✅ Доступ открыт: {_who(user_id, name, username)}"
+
+
+def admin_already(user_id: int) -> str:
+    return f"У пользователя <code>{user_id}</code> уже есть доступ."
+
+
+def admin_denied(user_id: int, name: str = "", username: str = "") -> str:
+    return f"🚫 Отклонено: {_who(user_id, name, username)}\nПередумаете — <code>/add {user_id}</code>"
+
+
+def admin_removed(user_id: int, existed: bool) -> str:
+    if existed:
+        return f"🗑 Доступ закрыт: <code>{user_id}</code>"
+    return f"Пользователя <code>{user_id}</code> нет в списке (владельца удалить нельзя)."
+
+
+def admin_users(owners: list[int], users: dict[int, dict], pending: dict[int, dict]) -> str:
+    lines = ["👥 <b>Кто может пользоваться ботом</b>", ""]
+    lines += [f"👑 Владелец: <code>{uid}</code>" for uid in owners]
+    if users:
+        lines += ["", "Добавленные:"]
+        lines += [f"• {_who(uid, u.get('name', ''), u.get('username', ''))}" for uid, u in users.items()]
+    else:
+        lines += ["", "Пока никого не добавлено."]
+    if pending:
+        lines += ["", "Ждут ответа:"]
+        lines += [f"• {_who(uid, u.get('name', ''), u.get('username', ''))}" for uid, u in pending.items()]
+    lines += [
+        "",
+        "Когда вам напишет новый человек, я пришлю заявку с кнопками.",
+        "Вручную: <code>/add ID</code> — добавить, <code>/remove ID</code> — убрать.",
+    ]
+    return "\n".join(lines)
+
+
+def remove_button(name: str, user_id: int) -> str:
+    return f"❌ Убрать {name or user_id}"
 
 
 DOWNLOADING = "📥 Получил файл, извлекаю голос…"

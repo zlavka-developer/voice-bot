@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -25,6 +25,7 @@ from aiogram.types import (
 from aiogram.utils.chat_action import ChatActionSender
 
 from . import texts
+from .access import AccessStore
 from .audio import AudioError, encode_chunks, extract_voice_sample
 from .config import Settings
 from .engine import EngineError, VoiceEngine
@@ -81,9 +82,21 @@ class BotState:
 # --------------------------------------------------------------------------- access
 
 
+def _request_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(text=texts.ACCESS_ALLOW, callback_data=f"access:allow:{user_id}"),
+            InlineKeyboardButton(text=texts.ACCESS_DENY, callback_data=f"access:deny:{user_id}"),
+        ]]
+    )
+
+
 class AccessMiddleware(BaseMiddleware):
-    def __init__(self, settings: Settings):
-        self.settings = settings
+    """Lets allowed users through. A stranger is told the bot is private and the owner gets a
+    one-tap request ("allow" / "deny"); refused users are ignored from then on."""
+
+    def __init__(self, access: AccessStore):
+        self.access = access
 
     async def __call__(
         self,
@@ -93,13 +106,29 @@ class AccessMiddleware(BaseMiddleware):
     ) -> Any:
         user = data.get("event_from_user")
         user_id = user.id if user else None
-        if self.settings.is_allowed(user_id):
+        if self.access.is_allowed(user_id):
             return await handler(event, data)
         log.info("Rejected user %s", user_id)
-        if isinstance(event, Message):
-            await event.answer(texts.no_access(user_id))
-        elif isinstance(event, CallbackQuery):
+        if user is None:
+            return None
+        if isinstance(event, CallbackQuery):
             await event.answer("Нет доступа", show_alert=True)
+            return None
+        if self.access.is_blocked(user_id) or not isinstance(event, Message):
+            return None
+        is_new = self.access.request(user.id, user.full_name, user.username)
+        await event.answer(texts.ACCESS_REQUESTED if is_new else texts.ACCESS_PENDING)
+        if is_new:
+            bot: Bot = data["bot"]
+            for admin_id in self.access.admins:
+                try:
+                    await bot.send_message(
+                        admin_id,
+                        texts.admin_request(user.id, user.full_name, user.username or ""),
+                        reply_markup=_request_keyboard(user.id),
+                    )
+                except TelegramAPIError as exc:   # e.g. the owner has never started the bot
+                    log.warning("Could not notify admin %s about an access request: %s", admin_id, exc)
         return None
 
 
@@ -160,8 +189,11 @@ def _audio_title(text: str) -> str:
 # --------------------------------------------------------------------------- commands
 
 
-async def cmd_start(message: Message, settings: Settings) -> None:
-    await message.answer(texts.start(settings.max_text_chars, settings.max_sample_seconds))
+async def cmd_start(message: Message, settings: Settings, access: AccessStore) -> None:
+    text = texts.start(settings.max_text_chars, settings.max_sample_seconds)
+    if access.is_admin(message.from_user.id):
+        text += texts.OWNER_HINT
+    await message.answer(text)
 
 
 async def cmd_voice(message: Message, engine: VoiceEngine) -> None:
@@ -173,6 +205,114 @@ async def cmd_delete(message: Message, engine: VoiceEngine, bot_state: BotState)
     if pending:
         pending.cleanup()
     await message.answer(texts.deleted(engine.delete_voice(message.from_user.id)))
+
+
+# --------------------------------------------------------------------------- owner: who may use the bot
+
+
+async def _tell(bot: Bot, user_id: int, text: str) -> None:
+    try:
+        await bot.send_message(user_id, text)
+    except TelegramAPIError as exc:       # the person has not started the bot or blocked it
+        log.info("Could not message user %s: %s", user_id, exc)
+
+
+def _users_view(access: AccessStore) -> tuple[str, InlineKeyboardMarkup | None]:
+    text = texts.admin_users(sorted(access.admins | access.owners), access.users, access.pending)
+    rows = [
+        [InlineKeyboardButton(text=texts.remove_button(u.get("name", ""), uid), callback_data=f"access:remove:{uid}")]
+        for uid, u in list(access.users.items())[:50]
+    ]
+    rows += [
+        [
+            InlineKeyboardButton(text=f"{texts.ACCESS_ALLOW} {u.get('name') or uid}", callback_data=f"access:allow:{uid}"),
+            InlineKeyboardButton(text=texts.ACCESS_DENY, callback_data=f"access:deny:{uid}"),
+        ]
+        for uid, u in list(access.pending.items())[:20]
+    ]
+    return text, InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+def _parse_user_id(command: CommandObject) -> int | None:
+    arg = (command.args or "").strip().split()[0:1]
+    return int(arg[0]) if arg and arg[0].isdigit() else None
+
+
+async def cmd_users(message: Message, access: AccessStore) -> None:
+    if not access.is_admin(message.from_user.id):
+        await message.answer(texts.ADMIN_OPEN_BOT if access.open_to_everyone else texts.ADMIN_ONLY)
+        return
+    text, keyboard = _users_view(access)
+    await message.answer(text, reply_markup=keyboard)
+
+
+async def cmd_add(message: Message, command: CommandObject, bot: Bot, access: AccessStore) -> None:
+    if not access.is_admin(message.from_user.id):
+        await message.answer(texts.ADMIN_OPEN_BOT if access.open_to_everyone else texts.ADMIN_ONLY)
+        return
+    user_id = _parse_user_id(command)
+    if user_id is None:
+        await message.answer(texts.ADMIN_USAGE_ADD)
+        return
+    known = access.describe(user_id)
+    if access.add(user_id):
+        await message.answer(texts.admin_granted(user_id, known.get("name", ""), known.get("username", "")))
+        await _tell(bot, user_id, texts.ACCESS_GRANTED_USER)
+    else:
+        await message.answer(texts.admin_already(user_id))
+
+
+async def cmd_remove(message: Message, command: CommandObject, bot: Bot, access: AccessStore) -> None:
+    if not access.is_admin(message.from_user.id):
+        await message.answer(texts.ADMIN_OPEN_BOT if access.open_to_everyone else texts.ADMIN_ONLY)
+        return
+    user_id = _parse_user_id(command)
+    if user_id is None:
+        await message.answer(texts.ADMIN_USAGE_REMOVE)
+        return
+    existed = access.remove(user_id)
+    await message.answer(texts.admin_removed(user_id, existed))
+    if existed:
+        await _tell(bot, user_id, texts.ACCESS_REMOVED_USER)
+
+
+async def on_access_button(callback: CallbackQuery, bot: Bot, access: AccessStore) -> None:
+    if not access.is_admin(callback.from_user.id):
+        await callback.answer(texts.ADMIN_ONLY, show_alert=True)
+        return
+    try:
+        _, action, raw_id = (callback.data or "").split(":")
+        user_id = int(raw_id)
+    except ValueError:
+        await callback.answer()
+        return
+    known = access.describe(user_id)
+    name, username = known.get("name", ""), known.get("username", "")
+    await callback.answer()
+    if action == "allow":
+        added = access.add(user_id)
+        reply = texts.admin_granted(user_id, name, username) if added else texts.admin_already(user_id)
+        if added:
+            await _tell(bot, user_id, texts.ACCESS_GRANTED_USER)
+    elif action == "deny":
+        access.deny(user_id)
+        reply = texts.admin_denied(user_id, name, username)
+    elif action == "remove":
+        existed = access.remove(user_id)
+        if existed:
+            await _tell(bot, user_id, texts.ACCESS_REMOVED_USER)
+        reply, keyboard = _users_view(access)
+        if isinstance(callback.message, Message):
+            try:
+                await callback.message.edit_text(reply, reply_markup=keyboard)
+                return
+            except TelegramBadRequest:
+                pass
+        await bot.send_message(callback.from_user.id, reply, reply_markup=keyboard)
+        return
+    else:
+        return
+    await _show(callback, bot, reply)
 
 
 # --------------------------------------------------------------------------- voice sample
@@ -403,6 +543,10 @@ def create_router() -> Router:
     router.message.register(cmd_start, Command("help"))
     router.message.register(cmd_voice, Command("voice"))
     router.message.register(cmd_delete, Command("delete"))
+    router.message.register(cmd_users, Command("users"))
+    router.message.register(cmd_add, Command("add"))
+    router.message.register(cmd_remove, Command("remove"))
+    router.callback_query.register(on_access_button, F.data.startswith("access:"))
     router.message.register(on_media, F.video | F.video_note | F.voice | F.audio | F.document)
     router.callback_query.register(on_consent_no, F.data == "consent:no")
     router.callback_query.register(on_consent_yes, F.data == "consent:yes")

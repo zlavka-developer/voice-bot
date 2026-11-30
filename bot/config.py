@@ -52,6 +52,8 @@ class Settings:
     telegram_token: str
     # Empty set = bot is open to everyone (and everyone shares your server's CPU).
     allowed_user_ids: frozenset[int] = field(default_factory=frozenset)
+    # Who may let other people in from inside Telegram (default: everyone in allowed_user_ids).
+    admin_user_ids: frozenset[int] = field(default_factory=frozenset)
     max_text_chars: int = 4000
     # Where cloned voices and the downloaded model are stored (mount a volume here).
     data_dir: Path = Path("data")
@@ -99,6 +101,7 @@ class Settings:
         settings = cls(
             telegram_token=token,
             allowed_user_ids=_get_ids("ALLOWED_USER_IDS"),
+            admin_user_ids=_get_ids("ADMIN_USER_IDS"),
             max_text_chars=_get_int("MAX_TEXT_CHARS", 4000),
             data_dir=Path(os.getenv("DATA_DIR", "").strip() or "data"),
             language=os.getenv("TTS_LANGUAGE", "").strip().lower() or "auto",
@@ -126,8 +129,3 @@ class Settings:
         if settings.min_sample_seconds >= settings.max_sample_seconds:
             raise ConfigError("MIN_SAMPLE_SECONDS должно быть меньше MAX_SAMPLE_SECONDS")
         return settings
-
-    def is_allowed(self, user_id: int | None) -> bool:
-        if not self.allowed_user_ids:
-            return True
-        return user_id is not None and user_id in self.allowed_user_ids
