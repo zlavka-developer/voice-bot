@@ -41,6 +41,35 @@ def build_dispatcher(settings: Settings, engine: Any) -> Dispatcher:
     return dp
 
 
+def describe_host() -> str:
+    """CPU / memory summary for the logs (helps choosing settings for the server)."""
+    import os
+
+    def read(path: str) -> str:
+        try:
+            with open(path) as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    cpuinfo = read("/proc/cpuinfo")
+    model = next((l.split(":", 1)[1].strip() for l in cpuinfo.splitlines() if l.startswith("model name")), "?")
+    flags = next((l.split(":", 1)[1].split() for l in cpuinfo.splitlines() if l.startswith("flags")), [])
+    wanted = ["avx2", "avx512f", "avx512_vnni", "avx512_bf16", "amx_bf16", "amx_int8"]
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cores = os.cpu_count() or 0
+    mem_total = next((int(l.split()[1]) // 1024 for l in read("/proc/meminfo").splitlines() if l.startswith("MemTotal")), 0)
+    cg_mem = (read("/sys/fs/cgroup/memory.max") or read("/sys/fs/cgroup/memory/memory.limit_in_bytes")).strip()
+    cg_cpu = read("/sys/fs/cgroup/cpu.max").strip()
+    limit = f"{int(cg_mem) // 2**20} MB" if cg_mem.isdigit() else (cg_mem or "?")
+    return (
+        f"cpu='{model}' cores={cores} cpu.max='{cg_cpu or '?'}' ram={mem_total} MB "
+        f"ram_limit={limit} flags={[f for f in wanted if f in flags]}"
+    )
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -53,6 +82,7 @@ async def main() -> None:
         log.error("%s", exc)
         sys.exit(1)
 
+    log.info("Host: %s", describe_host())
     for tool in ("ffmpeg", "ffprobe"):
         if shutil.which(tool) is None:
             log.error("%s не найден. Установите ffmpeg (см. README).", tool)
