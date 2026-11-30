@@ -58,7 +58,7 @@ def test_4000_chars_gives_reasonable_number_of_chunks() -> None:
     text = (LONG_RU + " ") * 16
     text = text[:4000]
     chunks = split_text(text, "ru")
-    assert 20 <= len(chunks) <= 34
+    assert 30 <= len(chunks) <= 90          # one unit per sentence (short ones merged)
 
 
 def test_cjk_uses_shorter_chunks() -> None:

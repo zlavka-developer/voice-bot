@@ -63,6 +63,10 @@ class Settings:
     # "audio" = mp3 file with a player, "voice" = Telegram voice message (ogg/opus).
     send_as: str = "audio"
     speed: float = 1.0
+    # Minimum pauses at punctuation, in milliseconds (all three 0 = leave pacing to the model).
+    pause_comma_ms: int = 240
+    pause_sentence_ms: int = 500
+    pause_paragraph_ms: int = 900
     temperature: float = 0.9
     # CPU threads for the neural network (0 = all CPUs available to the container).
     threads: int = 0
@@ -102,6 +106,9 @@ class Settings:
             min_sample_seconds=_get_int("MIN_SAMPLE_SECONDS", 5),
             send_as=send_as,
             speed=_get_float("VOICE_SPEED", 1.0),
+            pause_comma_ms=_get_int("PAUSE_COMMA_MS", 240),
+            pause_sentence_ms=_get_int("PAUSE_SENTENCE_MS", 500),
+            pause_paragraph_ms=_get_int("PAUSE_PARAGRAPH_MS", 900),
             temperature=_get_float("VOICE_TEMPERATURE", 0.9),
             threads=_get_int("TORCH_THREADS", 0),
             batch_size=_get_int("TTS_BATCH_SIZE", 4),
@@ -111,6 +118,9 @@ class Settings:
             raise ConfigError("MAX_TEXT_CHARS должно быть больше 0")
         if not 1 <= settings.batch_size <= 16:
             raise ConfigError("TTS_BATCH_SIZE должно быть от 1 до 16")
+        for name in ("pause_comma_ms", "pause_sentence_ms", "pause_paragraph_ms"):
+            if not 0 <= getattr(settings, name) <= 5000:
+                raise ConfigError(f"{name.upper()} должно быть от 0 до 5000 (миллисекунды)")
         if not 0.5 <= settings.speed <= 2.0:
             raise ConfigError("VOICE_SPEED должно быть от 0.5 до 2.0")
         if settings.min_sample_seconds >= settings.max_sample_seconds:

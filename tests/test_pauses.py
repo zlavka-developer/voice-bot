@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from bot.pauses import (
+    PauseSettings,
+    TimedWord,
+    Unit,
+    enforce_pauses,
+    match_ratio,
+    measure_pauses,
+    split_units,
+    tokenize,
+    trim_silence,
+)
+
+SR = 24000
+SETTINGS = PauseSettings(comma=0.24, sentence=0.5, ellipsis=0.7, paragraph=0.9)
+
+
+# --------------------------------------------------------------------------- text
+
+
+def kinds(text: str) -> list[str]:
+    return [t.pause_kind for t in tokenize(text)]
+
+
+def test_tokenize_marks_punctuation() -> None:
+    assert kinds("Привет, мир! Как дела… хорошо; да: нет") == ["comma", "sentence", "", "ellipsis", "comma", "comma", ""]
+
+
+def test_tokenize_dash_and_hyphen() -> None:
+    assert kinds("Москва — столица России") == ["comma", "", ""]      # pause at the dash
+    assert kinds("кто-то что-нибудь сказал") == ["", "", ""]          # hyphenated words are single words
+    assert [t.norm for t in tokenize("кто-то сказал")] == ["ктото", "сказал"]
+
+
+def test_tokenize_quotes_and_end_of_unit() -> None:
+    assert kinds("Он сказал: «Привет», и ушёл.") == ["", "comma", "comma", "", ""]   # final mark belongs to the unit
+    assert kinds("Что... правда?") == ["ellipsis", ""]
+
+
+def test_units_are_sentences_with_their_pauses() -> None:
+    text = "Первое длинное предложение для проверки. А это второе, тоже достаточно длинное? И третье, чтобы наконец закончить!"
+    units = split_units(text)
+    assert [u.pause_kind for u in units] == ["sentence", "sentence", ""]
+    assert units[0].text == "Первое длинное предложение для проверки."
+    assert " ".join(u.text for u in units) == text
+
+
+def test_paragraph_break_and_ellipsis() -> None:
+    units = split_units("Вот такое длинное первое предложение абзаца…  И ещё одно длинное предложение.\n\nНовый абзац начинается с этого предложения.")
+    assert [u.pause_kind for u in units] == ["ellipsis", "paragraph", ""]
+
+
+def test_short_sentences_are_merged_with_a_neighbour() -> None:
+    units = split_units("Да. Нет. Это уже достаточно длинное предложение, чтобы стоять отдельно от остальных.")
+    assert len(units) == 1 or units[0].text.startswith("Да. Нет.")
+    assert all(len(u.text) >= 20 for u in units)
+
+
+def test_long_sentence_is_cut_at_commas() -> None:
+    sentence = ", ".join(["очень длинное перечисление разных вещей"] * 12) + "."
+    units = split_units(sentence + " Следующее обычное предложение для проверки.", limit=200)
+    assert all(len(u.text) <= 200 for u in units)
+    assert [u.pause_kind for u in units[:-2]] == ["comma"] * (len(units) - 2)
+    assert units[-2].pause_kind == "sentence" and units[-1].pause_kind == ""
+    assert " ".join(u.text for u in units).split() == (sentence + " Следующее обычное предложение для проверки.").split()
+
+
+@pytest.mark.parametrize("text", ["", "   ", "\n\n"])
+def test_empty_text(text: str) -> None:
+    assert split_units(text) == []
+
+
+def test_single_word() -> None:
+    assert split_units("Привет") == [Unit("Привет", "")]
+
+
+# --------------------------------------------------------------------------- audio
+
+
+def speech(words: list[str], gaps: list[float], word_len: float = 0.3) -> tuple[np.ndarray, list[TimedWord]]:
+    """Synthetic 'speech': a tone burst per word, ``gaps[i]`` seconds of silence after word i."""
+    rng = np.random.default_rng(0)
+    parts, timed, t = [np.zeros(int(0.1 * SR), np.float32)], [], 0.1
+    for i, word in enumerate(words):
+        n = int(word_len * SR)
+        burst = 0.3 * np.sin(2 * np.pi * (180 + 40 * i) * np.arange(n) / SR).astype(np.float32)
+        burst += 0.01 * rng.standard_normal(n).astype(np.float32)
+        parts.append(burst)
+        timed.append(TimedWord(t, t + word_len, " " + word))
+        t += word_len
+        gap = gaps[i] if i < len(gaps) else 0.0
+        parts.append(np.zeros(int(gap * SR), np.float32))
+        t += gap
+    parts.append(np.zeros(int(0.1 * SR), np.float32))
+    return np.concatenate(parts), timed
+
+
+def pauses_of(wav: np.ndarray, text: str, timed: list[TimedWord]) -> list[tuple[str, float]]:
+    return measure_pauses(wav, SR, text, timed)
+
+
+def shifted(timed: list[TimedWord], wav_before: np.ndarray, wav_after: np.ndarray, text: str) -> list[TimedWord]:
+    """Word timings after pauses were inserted (re-derived from the audio energy)."""
+    env = np.abs(wav_after) > 0.05
+    edges = np.flatnonzero(np.diff(env.astype(np.int8)))
+    starts = [0] + [int(e) for e in edges]
+    # bursts are separated by silence >= 10 ms: group loud samples into words
+    loud = np.flatnonzero(env)
+    groups, begin, prev = [], loud[0], loud[0]
+    for s in loud[1:]:
+        if s - prev > 0.01 * SR:
+            groups.append((begin, prev)); begin = s
+        prev = s
+    groups.append((begin, prev))
+    assert len(groups) == len(timed), (len(groups), len(timed), starts[:3])
+    return [TimedWord(a / SR, b / SR, w.text) for (a, b), w in zip(groups, timed)]
+
+
+def test_rushed_commas_and_full_stops_get_pauses() -> None:
+    text = "раз, два три. четыре пять, шесть"
+    words = ["раз", "два", "три", "четыре", "пять", "шесть"]
+    wav, timed = speech(words, gaps=[0.02, 0.02, 0.02, 0.02, 0.02])       # no real pauses anywhere
+    before = pauses_of(wav, text, timed)
+    assert [k for k, _ in before] == ["comma", "sentence", "comma"] and all(sec < 0.06 for _, sec in before)
+
+    out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS)
+    assert stats["marks"] == 3 and stats["located"] == 3 and stats["extended"] == 3
+    after = pauses_of(out, text, shifted(timed, wav, out, text))
+    assert after[0][1] >= 0.23 and after[1][1] >= 0.49 and after[2][1] >= 0.23
+    added = (len(out) - len(wav)) / SR
+    assert added == pytest.approx(stats["added_s"], abs=0.02)
+    assert 0.85 < added < 1.0                                               # 0.24 + 0.5 + 0.24 minus what was there
+
+
+def test_existing_long_pauses_are_left_alone() -> None:
+    text = "раз, два три. четыре"
+    wav, timed = speech(["раз", "два", "три", "четыре"], gaps=[0.4, 0.02, 0.8])
+    out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS)
+    assert stats["extended"] == 0 and len(out) == len(wav)
+
+
+def test_short_pause_is_topped_up_not_doubled() -> None:
+    text = "раз, два"
+    wav, timed = speech(["раз", "два"], gaps=[0.1])
+    out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS)
+    assert (len(out) - len(wav)) / SR == pytest.approx(0.24 - 0.1, abs=0.03)
+
+
+def test_words_without_punctuation_are_untouched() -> None:
+    wav, timed = speech(["раз", "два", "три"], gaps=[0.02, 0.02])
+    out, stats = enforce_pauses(wav, SR, "раз два три", timed, SETTINGS)
+    assert stats["marks"] == 0 and np.array_equal(out, wav)
+
+
+def test_cut_through_continuous_sound_does_not_click() -> None:
+    text = "раз, два"
+    wav, timed = speech(["раз", "два"], gaps=[0.0])                         # words fused together
+    out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS)
+    assert stats["extended"] == 1
+    silent = np.flatnonzero(np.abs(out) == 0.0)
+    inside = silent[(silent > 0.15 * SR) & (silent < len(out) - 0.15 * SR)]
+    start, end = inside[0], inside[-1]
+    assert (end - start) / SR >= 0.22
+    # faded edges: the samples right next to the inserted silence are near zero
+    assert abs(out[start - 1]) < 0.05 and abs(out[end + 1]) < 0.05
+
+
+def test_transcript_mismatch_is_tolerated() -> None:
+    text = "раз, два три, четыре"
+    wav, timed = speech(["раз", "два", "тры", "четыре"], gaps=[0.02, 0.02, 0.02])   # third word misheard
+    out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS)
+    assert stats["marks"] == 2 and stats["located"] == 1 and stats["extended"] == 1
+    assert match_ratio(tokenize(text), timed) == pytest.approx(0.75)
+
+
+def test_no_words_no_change() -> None:
+    wav, _ = speech(["раз", "два"], gaps=[0.02])
+    out, stats = enforce_pauses(wav, SR, "раз, два", [], SETTINGS)
+    assert np.array_equal(out, wav) and stats["located"] == 0
+
+
+def test_trim_silence() -> None:
+    wav, _ = speech(["раз"], gaps=[])
+    padded = np.concatenate([np.zeros(SR, np.float32), wav, np.zeros(SR, np.float32)])
+    trimmed = trim_silence(padded, SR)
+    assert 0.3 <= len(trimmed) / SR <= 0.42
+    assert np.max(np.abs(trimmed)) > 0.2
+    assert np.array_equal(trim_silence(np.zeros(SR, np.float32), SR), np.zeros(SR, np.float32))

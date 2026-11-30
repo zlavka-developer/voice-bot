@@ -33,7 +33,9 @@ def _score(words: list[Word], i: int, j: int, target: float) -> float:
     gaps = [b.start - a.end for a, b in zip(span, span[1:])]
     if gaps and max(gaps) > 1.5:          # long silence or music in the middle
         score -= 0.5
-    score -= 0.15 * sum(g for g in gaps if g > 0.6)   # prefer fluent speech over halting speech
+    # Natural pauses at commas and full stops are welcome (the clone copies the pacing of the
+    # reference); only long hesitations count against a window.
+    score -= 0.15 * sum(g for g in gaps if g > 0.9)
     chars = sum(len(w.text.strip()) for w in span)
     if chars / max(dur, 0.1) < 6:          # too few words for the time: music, noise, hallucination
         score -= 0.4

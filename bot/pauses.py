@@ -1,0 +1,317 @@
+"""Make generated speech respect punctuation.
+
+Two tools, both pure Python + numpy (no model imports) so they can be unit-tested:
+
+* ``split_units`` cuts a text into sentence-sized units and says how long the pause after
+  each one must be (full stop, question mark, ellipsis, paragraph break ...). The units are
+  generated separately, so these pauses are exact.
+* ``enforce_pauses`` handles punctuation *inside* a unit (commas, dashes, short sentences
+  that were merged). Given word timings of the generated audio (from Whisper) it finds the
+  spot after each punctuated word, measures the silence that is already there and, if it is
+  shorter than required, inserts the missing silence at the quietest point.
+"""
+
+from __future__ import annotations
+
+import difflib
+import re
+from dataclasses import dataclass
+
+import numpy as np
+
+SENTENCE_MARKS = ".!?"
+ELLIPSIS_MARKS = "…"
+CLAUSE_MARKS = ",;:"
+DASHES = "—–"
+
+
+@dataclass(frozen=True)
+class PauseSettings:
+    comma: float = 0.22        # , ; : and dashes
+    sentence: float = 0.45     # . ! ?
+    ellipsis: float = 0.65     # … / ...
+    paragraph: float = 0.85    # line break
+
+    def for_kind(self, kind: str) -> float:
+        return {"comma": self.comma, "sentence": self.sentence, "ellipsis": self.ellipsis,
+                "paragraph": self.paragraph}.get(kind, 0.0)
+
+
+@dataclass(frozen=True)
+class Unit:
+    text: str
+    pause_kind: str            # what follows the unit: "sentence", "ellipsis", "paragraph", "comma" or ""
+
+
+@dataclass(frozen=True)
+class Token:
+    norm: str                  # lower-case letters/digits only, for matching with the transcript
+    pause_kind: str            # punctuation after this word: "", "comma", "sentence", "ellipsis"
+
+
+@dataclass(frozen=True)
+class TimedWord:
+    start: float
+    end: float
+    text: str
+
+
+# --------------------------------------------------------------------------- text
+
+
+def _norm(word: str) -> str:
+    return re.sub(r"[^0-9a-zа-я]+", "", word.lower().replace("ё", "е"))
+
+
+def _kind_of_tail(tail: str) -> str:
+    """Pause kind for the punctuation that ends a word or a unit."""
+    tail = tail.rstrip("\"'»”)]")
+    if tail.endswith(ELLIPSIS_MARKS) or tail.endswith(".."):
+        return "ellipsis"
+    if tail[-1:] in SENTENCE_MARKS:
+        return "sentence"
+    if tail[-1:] in CLAUSE_MARKS or tail[-1:] in DASHES:
+        return "comma"
+    return ""
+
+
+def tokenize(text: str) -> list[Token]:
+    """Words of ``text`` with the kind of pause their trailing punctuation asks for."""
+    tokens: list[Token] = []
+    for raw in text.split():
+        norm = _norm(raw)
+        if not norm:                       # a standalone mark such as " — ": pause after the previous word
+            kind = _kind_of_tail(raw) or ("comma" if raw in DASHES or raw == "-" else "")
+            if tokens and kind and not tokens[-1].pause_kind:
+                tokens[-1] = Token(tokens[-1].norm, kind)
+            continue
+        tokens.append(Token(norm, _kind_of_tail(raw)))
+    if tokens:                             # the end of the unit is handled by the unit's own pause
+        tokens[-1] = Token(tokens[-1].norm, "")
+    return tokens
+
+
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?…])[\"'»”)\]]*\s+")
+_CLAUSE_SPLIT = re.compile(r"(?<=[,;:])\s+|\s+(?=[—–]\s)")
+
+
+def _pack(pieces: list[str], limit: int) -> list[str]:
+    chunks: list[str] = []
+    current = ""
+    for piece in pieces:
+        candidate = f"{current} {piece}" if current else piece
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = piece
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _split_long(sentence: str, limit: int) -> list[str]:
+    if len(sentence) <= limit:
+        return [sentence]
+    parts: list[str] = []
+    for clause in _CLAUSE_SPLIT.split(sentence):
+        if len(clause) <= limit:
+            parts.append(clause)
+            continue
+        words: list[str] = []
+        for word in clause.split():
+            words += [word[i : i + limit] for i in range(0, len(word), limit)]  # absurdly long "words"
+        parts += _pack(words, limit)
+    return _pack(parts, limit)
+
+
+def split_units(text: str, limit: int = 200, merge_below: int = 30) -> list[Unit]:
+    """Split text into units to generate one by one, each with the pause that must follow it.
+
+    A unit is normally one sentence. Very short sentences are merged with a neighbour (tiny
+    generations are less stable); sentences longer than ``limit`` are cut at commas.
+    """
+    units: list[Unit] = []
+    paragraphs = [p for p in re.split(r"\s*\n+\s*", text.strip()) if p.strip()]
+    for p_index, paragraph in enumerate(paragraphs):
+        sentences = [" ".join(s.split()) for s in _SENTENCE_SPLIT.split(paragraph) if s and s.strip()]
+        merged: list[str] = []
+        for sentence in sentences:
+            if merged and len(merged[-1]) + 1 + len(sentence) <= limit and (
+                len(sentence) < merge_below or len(merged[-1]) < merge_below
+            ):
+                merged[-1] = f"{merged[-1]} {sentence}"
+            else:
+                merged.append(sentence)
+        for s_index, sentence in enumerate(merged):
+            pieces = _split_long(sentence, limit)
+            for k, piece in enumerate(pieces):
+                if k < len(pieces) - 1:
+                    kind = _kind_of_tail(piece) or "comma"
+                elif s_index < len(merged) - 1:
+                    kind = _kind_of_tail(piece) or "sentence"
+                elif p_index < len(paragraphs) - 1:
+                    kind = "paragraph"
+                else:
+                    kind = ""
+                units.append(Unit(piece, kind))
+    return units
+
+
+# --------------------------------------------------------------------------- audio
+
+
+def rms_envelope(wav: np.ndarray, sr: int, hop: float = 0.01, window: float = 0.02) -> np.ndarray:
+    hop_n, win_n = max(1, int(sr * hop)), max(1, int(sr * window))
+    if len(wav) < win_n:
+        return np.zeros(0, dtype=np.float32)
+    frames = 1 + (len(wav) - win_n) // hop_n
+    idx = np.arange(win_n)[None, :] + hop_n * np.arange(frames)[:, None]
+    return np.sqrt(np.mean(np.square(wav[idx], dtype=np.float64), axis=1)).astype(np.float32)
+
+
+def quiet_threshold(env: np.ndarray) -> float:
+    """Level below which a frame counts as a pause: well under the speech level of this clip."""
+    if len(env) == 0:
+        return 0.0
+    loud = env[env >= np.percentile(env, 60)]
+    return float(max(0.08 * np.median(loud), 1e-4)) if len(loud) else 1e-4
+
+
+def _longest_quiet_run(env: np.ndarray, lo: int, hi: int, thr: float) -> tuple[int, int]:
+    """(start, length) in frames of the longest run below ``thr`` within [lo, hi)."""
+    best_start, best_len, run_start = lo, 0, None
+    for i in range(lo, hi + 1):
+        quiet = i < hi and env[i] < thr
+        if quiet and run_start is None:
+            run_start = i
+        elif not quiet and run_start is not None:
+            if i - run_start > best_len:
+                best_start, best_len = run_start, i - run_start
+            run_start = None
+    return best_start, best_len
+
+
+def trim_silence(wav: np.ndarray, sr: int, keep: float = 0.03) -> np.ndarray:
+    """Remove leading/trailing silence, keeping ``keep`` seconds of margin."""
+    hop = 0.01
+    env = rms_envelope(wav, sr, hop)
+    if len(env) == 0:
+        return wav
+    thr = quiet_threshold(env)
+    loud = np.nonzero(env >= thr)[0]
+    if len(loud) == 0:
+        return wav
+    start = max(0, int((loud[0] * hop - keep) * sr))
+    end = min(len(wav), int((loud[-1] * hop + 0.02 + keep) * sr))
+    return wav[start:end]
+
+
+def align(tokens: list[Token], words: list[TimedWord]) -> dict[int, int]:
+    """Map token index -> transcript word index for the words both sides agree on."""
+    hyp = [_norm(w.text) for w in words]
+    matcher = difflib.SequenceMatcher(a=[t.norm for t in tokens], b=hyp, autojunk=False)
+    mapping: dict[int, int] = {}
+    for block in matcher.get_matching_blocks():
+        for k in range(block.size):
+            mapping[block.a + k] = block.b + k
+    return mapping
+
+
+def match_ratio(tokens: list[Token], words: list[TimedWord]) -> float:
+    """Share of the text's words found, in order, in the transcript (1.0 = everything said)."""
+    if not tokens:
+        return 1.0
+    return len(align(tokens, words)) / len(tokens)
+
+
+def enforce_pauses(
+    wav: np.ndarray,
+    sr: int,
+    text: str,
+    words: list[TimedWord],
+    settings: PauseSettings,
+    fade: float = 0.012,
+) -> tuple[np.ndarray, dict]:
+    """Lengthen the pauses after punctuated words to at least the configured duration.
+
+    Returns the new waveform and statistics: how many punctuation marks were located, how many
+    needed a longer pause, and how much silence was added in total.
+    """
+    hop = 0.01
+    tokens = tokenize(text)
+    words = [w for w in words if _norm(w.text)]
+    mapping = align(tokens, words)
+    env = rms_envelope(wav, sr, hop)
+    stats = {"marks": sum(1 for t in tokens if t.pause_kind), "located": 0, "extended": 0, "added_s": 0.0}
+    if len(env) == 0 or not mapping:
+        return wav, stats
+    thr = quiet_threshold(env)
+
+    inserts: list[tuple[int, int, bool]] = []          # (sample position, samples to add, cut through sound?)
+    for ti, token in enumerate(tokens):
+        target = settings.for_kind(token.pause_kind)
+        wi = mapping.get(ti)
+        if target <= 0 or wi is None or wi + 1 >= len(words):
+            continue
+        stats["located"] += 1
+        this, nxt = words[wi], words[wi + 1]
+        # Search from the middle of this word to the middle of the next: robust to the
+        # ±100 ms inaccuracy of the word timings.
+        lo = int(((this.start + this.end) / 2) / hop)
+        hi = min(len(env), int(((nxt.start + nxt.end) / 2) / hop) + 1)
+        if hi - lo < 2:
+            continue
+        run_start, run_len = _longest_quiet_run(env, lo, hi, thr)
+        existing = run_len * hop
+        if existing >= target:
+            continue
+        if run_len:
+            frame, through_sound = run_start + run_len // 2, False
+        else:                                           # no silence at all: cut at the quietest spot near the boundary
+            b_lo = max(lo, int((this.end - 0.12) / hop))
+            b_hi = min(hi, int((nxt.start + 0.12) / hop) + 1)
+            if b_hi <= b_lo:
+                b_lo, b_hi = lo, hi
+            frame, through_sound = b_lo + int(np.argmin(env[b_lo:b_hi])), True
+        position = min(len(wav), int((frame * hop + 0.01) * sr))
+        inserts.append((position, int((target - existing) * sr), through_sound))
+        stats["extended"] += 1
+        stats["added_s"] += target - existing
+
+    if not inserts:
+        return wav, stats
+    out = wav.astype(np.float32, copy=True)
+    fade_n = max(1, int(fade * sr))
+    for position, n_silence, through_sound in sorted(inserts, reverse=True):
+        left, right = out[:position].copy(), out[position:].copy()
+        if through_sound:                               # soften the cut so it does not click
+            n = min(fade_n, len(left), len(right))
+            if n:
+                left[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)
+                right[:n] *= np.linspace(0.0, 1.0, n, dtype=np.float32)
+        out = np.concatenate([left, np.zeros(n_silence, dtype=np.float32), right])
+    stats["added_s"] = round(stats["added_s"], 2)
+    return out, stats
+
+
+def measure_pauses(wav: np.ndarray, sr: int, text: str, words: list[TimedWord]) -> list[tuple[str, float]]:
+    """(pause kind, actual silence in seconds) for every punctuation mark that can be located."""
+    hop = 0.01
+    tokens = tokenize(text)
+    words = [w for w in words if _norm(w.text)]
+    mapping = align(tokens, words)
+    env = rms_envelope(wav, sr, hop)
+    if len(env) == 0:
+        return []
+    thr = quiet_threshold(env)
+    result = []
+    for ti, token in enumerate(tokens):
+        wi = mapping.get(ti)
+        if not token.pause_kind or wi is None or wi + 1 >= len(words):
+            continue
+        lo = int(((words[wi].start + words[wi].end) / 2) / hop)
+        hi = min(len(env), int(((words[wi + 1].start + words[wi + 1].end) / 2) / hop) + 1)
+        result.append((token.pause_kind, _longest_quiet_run(env, lo, hi, thr)[1] * hop))
+    return result

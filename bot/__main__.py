@@ -16,9 +16,19 @@ from aiogram.types import BotCommand
 
 from .config import ConfigError, Settings
 from .engine import VoiceEngine, effective_cpus
+from .pauses import PauseSettings
 from .handlers import AccessMiddleware, BotState, create_router
 
 log = logging.getLogger("bot")
+
+
+def pause_settings(settings: Settings) -> PauseSettings | None:
+    comma, sentence, paragraph = (
+        settings.pause_comma_ms / 1000, settings.pause_sentence_ms / 1000, settings.pause_paragraph_ms / 1000
+    )
+    if comma == sentence == paragraph == 0:
+        return None
+    return PauseSettings(comma=comma, sentence=sentence, ellipsis=sentence * 1.4, paragraph=max(paragraph, sentence))
 
 
 def build_engine(settings: Settings) -> VoiceEngine:
@@ -30,6 +40,7 @@ def build_engine(settings: Settings) -> VoiceEngine:
         batch_size=settings.batch_size,
         idle_unload_seconds=settings.idle_unload_minutes * 60,
         temperature=settings.temperature,
+        pauses=pause_settings(settings),
     )
 
 

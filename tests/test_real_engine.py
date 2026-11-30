@@ -29,6 +29,13 @@ have_models = (MODELS_DIR / "qwen3-tts-0.6b" / "model.safetensors").is_file() an
 needs_models = pytest.mark.skipif(not have_models, reason=f"models not found in {MODELS_DIR}")
 
 
+TEXT = (
+    "Привет! Это проверка клонированного голоса. Сначала идёт длинное предложение, в котором есть запятые, "
+    "тире — и даже двоеточие: всё это должно быть слышно.\n\n"
+    "А это уже второй абзац, и перед ним должна быть пауза подлиннее."
+)
+
+
 def test_detect_language() -> None:
     assert detect_language("Привет, как дела?") == "ru"
     assert detect_language("Hello there") == "en"
@@ -67,11 +74,11 @@ async def test_clone_and_speak_with_real_model(tmp_path: Path) -> None:
         assert "Голос клонирован" in h.tg.last_text(), h.tg.texts()
         assert (settings.voices_dir / f"{USER_ID}.qwen.pt").is_file()
 
-        await h.send_text("Привет! Это проверка. Голос должен звучать похоже. А это уже третье предложение.")
+        await h.send_text(TEXT)
         [audio] = h.tg.of(SendAudio)
         out = tmp_path / "result.mp3"
         out.write_bytes(audio.audio.data)
-        assert 3 < await probe_duration(out) < 25
+        assert 8 < await probe_duration(out) < 45
         if os.getenv("VOICE_BOT_KEEP_RESULT"):
             Path(os.environ["VOICE_BOT_KEEP_RESULT"]).write_bytes(audio.audio.data)
     finally:

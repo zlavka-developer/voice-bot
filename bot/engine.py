@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from . import qwen_worker
+from .pauses import PauseSettings, split_units
 
 log = logging.getLogger(__name__)
 
@@ -63,50 +64,9 @@ def effective_cpus() -> int:
 # stable and to batch well.
 CHAR_LIMITS = {"zh": 80, "zh-cn": 80, "ja": 80, "ko": 100}
 DEFAULT_CHAR_LIMIT = 200
-_SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\s*\n+\s*")
-_CLAUSE_END = re.compile(r"(?<=[,;:])\s+|\s+(?=[—–-]\s)")
-
-
-def _pack(pieces: list[str], limit: int, joiner: str = " ") -> list[str]:
-    """Greedily join pieces into chunks no longer than ``limit``."""
-    chunks: list[str] = []
-    current = ""
-    for piece in pieces:
-        candidate = f"{current}{joiner}{piece}" if current else piece
-        if len(candidate) <= limit:
-            current = candidate
-        else:
-            if current:
-                chunks.append(current)
-            current = piece
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def _split_long(sentence: str, limit: int) -> list[str]:
-    if len(sentence) <= limit:
-        return [sentence]
-    parts: list[str] = []
-    for clause in _CLAUSE_END.split(sentence):
-        if len(clause) <= limit:
-            parts.append(clause)
-            continue
-        words: list[str] = []
-        for word in clause.split():
-            words += [word[i : i + limit] for i in range(0, len(word), limit)]  # absurdly long "words"
-        parts += _pack(words, limit)
-    return _pack(parts, limit)
-
-
 def split_text(text: str, language: str) -> list[str]:
-    """Split text into chunks the model can speak in one go, preferring sentence boundaries."""
-    limit = CHAR_LIMITS.get(language, DEFAULT_CHAR_LIMIT)
-    sentences = [s.strip() for s in _SENTENCE_END.split(text) if s and s.strip()]
-    pieces: list[str] = []
-    for sentence in sentences:
-        pieces += _split_long(" ".join(sentence.split()), limit)
-    return _pack(pieces, limit)
+    """Texts of the units ``text`` is generated in (see ``pauses.split_units``)."""
+    return [u.text for u in split_units(text, CHAR_LIMITS.get(language, DEFAULT_CHAR_LIMIT))]
 
 
 def detect_language(text: str, default: str = "ru") -> str:
@@ -128,6 +88,7 @@ class VoiceEngine:
         batch_size: int = 4,
         idle_unload_seconds: int = 600,
         temperature: float = 0.9,
+        pauses: PauseSettings | None = PauseSettings(),
     ):
         self.voices_dir = voices_dir
         self.models_dir = models_dir
@@ -138,6 +99,7 @@ class VoiceEngine:
         self.batch_size = max(1, batch_size)
         self.idle_unload_seconds = idle_unload_seconds
         self.temperature = temperature
+        self.pauses = pauses        # None = leave pacing entirely to the model
 
         # Measured generation speed (seconds per character), refined after every request and
         # used only for the "about N minutes" estimate. One chunk alone is slower per character
@@ -312,7 +274,10 @@ class VoiceEngine:
             raise EngineError("Голос не найден — пришлите видео или аудио ещё раз.")
         language = self.language_for(text)
         async with self._job():
-            chunks = split_text(text, language)
+            units = split_units(text, CHAR_LIMITS.get(language, DEFAULT_CHAR_LIMIT))
+            chunks = [u.text for u in units]
+            kinds = [u.pause_kind for u in units]
+            pauses = vars(self.pauses) if self.pauses else None
             files = [workdir / f"chunk{i:04d}.wav" for i in range(1, len(chunks) + 1)]
             was_loaded, started = self.loaded, time.monotonic()
             for start in range(0, len(chunks), self.batch_size):
@@ -326,6 +291,8 @@ class VoiceEngine:
                     language,
                     [str(f) for f in files[start:stop]],
                     self.temperature,
+                    kinds[start:stop],
+                    pauses,
                 )
             if on_progress:
                 await on_progress(len(chunks), len(chunks))
