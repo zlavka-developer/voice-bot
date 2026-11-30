@@ -21,7 +21,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY bot ./bot
 
 # Cloned voices and the XTTS-v2 model (~1.9 GB, downloaded on first start) live in
-# /data — mount a persistent volume there so they survive restarts and redeploys.
-VOLUME ["/data"]
+# /data — mount a persistent volume there (docker run -v ...:/data, or a Railway Volume)
+# so they survive restarts and redeploys. No VOLUME directive: Railway rejects it.
 
 CMD ["python", "-m", "bot"]
