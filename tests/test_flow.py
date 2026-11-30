@@ -483,3 +483,18 @@ def test_error_parsing_variants() -> None:
     assert e.message == "field required"
     e = _parse_error(502, b"<html>Bad gateway</html>")
     assert e.http_status == 502 and "Bad gateway" in e.message
+
+
+async def test_works_without_elevenlabs_key(
+    base_settings: Settings, el_server: tuple[FakeElevenLabs, str], video_with_audio: Path
+) -> None:
+    h = Harness(replace(base_settings, elevenlabs_api_key=""), el_server[0])
+    await h.send_text("/start")
+    assert "Привет! Я клонирую голос" in h.tg.last_text()
+    await h.send_video(video_with_audio)
+    await h.press("consent:yes")
+    assert "не добавил ключ ElevenLabs" in h.tg.last_text()
+    await h.send_text("Привет")
+    assert "не добавил ключ ElevenLabs" in h.tg.last_text()
+    assert el_server[0].requests == []
+    await h.close()

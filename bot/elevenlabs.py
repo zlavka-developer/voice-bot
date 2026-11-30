@@ -61,6 +61,8 @@ class ElevenLabsClient:
             await self._session.close()
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> bytes:
+        if not self._api_key:
+            raise ElevenLabsError(401, "missing_api_key", "ELEVENLABS_API_KEY is not set")
         session = self._get_session()
         async with session.request(method, f"{self._base_url}{path}", **kwargs) as resp:
             body = await resp.read()

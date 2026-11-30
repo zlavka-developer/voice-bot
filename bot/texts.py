@@ -122,6 +122,11 @@ def generating(length: int) -> str:
 def elevenlabs_error(exc: ElevenLabsError) -> str:
     code = (exc.code or "").lower()
     msg = exc.message.lower()
+    if code == "missing_api_key":
+        return (
+            "🛠 Бот ещё не до конца настроен: владелец не добавил ключ ElevenLabs "
+            "(переменная ELEVENLABS_API_KEY). Попробуйте чуть позже."
+        )
     if "quota" in code or "quota" in msg or "credits" in msg:
         return "💳 На аккаунте ElevenLabs закончились символы (кредиты). Пополните баланс или дождитесь обновления лимита."
     if "instant_voice_cloning" in code or "instant voice cloning" in msg or "can_not_use" in code:

@@ -81,11 +81,10 @@ class Settings:
         load_dotenv()
         token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         api_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
-        missing = [n for n, v in (("TELEGRAM_BOT_TOKEN", token), ("ELEVENLABS_API_KEY", api_key)) if not v]
-        if missing:
-            raise ConfigError(
-                "Не заданы переменные окружения: " + ", ".join(missing) + ". См. .env.example"
-            )
+        if not token:
+            raise ConfigError("Не задана переменная окружения TELEGRAM_BOT_TOKEN. См. .env.example")
+        # ELEVENLABS_API_KEY may be empty: the bot still starts (so /start and access
+        # control work) and tells users that cloning is not configured yet.
 
         send_as = os.getenv("SEND_AS", "audio").strip().lower() or "audio"
         if send_as not in {"audio", "voice"}:

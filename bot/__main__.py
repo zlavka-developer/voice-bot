@@ -51,6 +51,8 @@ async def main() -> None:
             log.error("%s не найден. Установите ffmpeg (см. README).", tool)
             sys.exit(1)
 
+    if not settings.elevenlabs_api_key:
+        log.warning("ELEVENLABS_API_KEY не задан — бот работает, но клонировать и озвучивать не сможет.")
     if not settings.allowed_user_ids:
         log.warning(
             "ALLOWED_USER_IDS не задан — ботом может пользоваться кто угодно за счёт ваших "
