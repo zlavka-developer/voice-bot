@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import sys
 from typing import Any
@@ -14,20 +15,20 @@ from aiogram.enums import ParseMode
 from aiogram.types import BotCommand
 
 from .config import ConfigError, Settings
-from .engine import XttsEngine
+from .engine import VoiceEngine, effective_cpus
 from .handlers import AccessMiddleware, BotState, create_router
 
 log = logging.getLogger("bot")
 
 
-def build_engine(settings: Settings) -> XttsEngine:
-    return XttsEngine(
+def build_engine(settings: Settings) -> VoiceEngine:
+    return VoiceEngine(
         voices_dir=settings.voices_dir,
-        model_dir=settings.model_dir,
+        models_dir=settings.models_dir,
         language=settings.language,
         threads=settings.threads,
+        batch_size=settings.batch_size,
         idle_unload_seconds=settings.idle_unload_minutes * 60,
-        speed=settings.speed,
         temperature=settings.temperature,
     )
 
@@ -43,8 +44,6 @@ def build_dispatcher(settings: Settings, engine: Any) -> Dispatcher:
 
 def describe_host() -> str:
     """CPU / memory summary for the logs (helps choosing settings for the server)."""
-    import os
-
     def read(path: str) -> str:
         try:
             with open(path) as fh:
@@ -56,10 +55,7 @@ def describe_host() -> str:
     model = next((l.split(":", 1)[1].strip() for l in cpuinfo.splitlines() if l.startswith("model name")), "?")
     flags = next((l.split(":", 1)[1].split() for l in cpuinfo.splitlines() if l.startswith("flags")), [])
     wanted = ["avx2", "avx512f", "avx512_vnni", "avx512_bf16", "amx_bf16", "amx_int8"]
-    try:
-        cores = len(os.sched_getaffinity(0))
-    except AttributeError:
-        cores = os.cpu_count() or 0
+    cores = effective_cpus()
     mem_total = next((int(l.split()[1]) // 1024 for l in read("/proc/meminfo").splitlines() if l.startswith("MemTotal")), 0)
     cg_mem = (read("/sys/fs/cgroup/memory.max") or read("/sys/fs/cgroup/memory/memory.limit_in_bytes")).strip()
     cg_cpu = read("/sys/fs/cgroup/cpu.max").strip()
@@ -95,7 +91,12 @@ async def main() -> None:
         )
 
     engine = build_engine(settings)
-    engine.start()  # downloads the model on first run (~1.9 GB) in the background
+    engine.start()  # downloads the models on first run (~3 GB) in the background
+    benchmark = os.getenv("BENCHMARK_ON_START", "").strip()
+    if benchmark:  # diagnostic, e.g. BENCHMARK_ON_START=1,4,8 logs the speed for these batch sizes
+        sizes = [int(x) for x in benchmark.split(",") if x.strip().isdigit() and int(x) > 0]
+        benchmark_task = asyncio.create_task(engine.benchmark(sizes or [settings.batch_size]))
+        benchmark_task.add_done_callback(lambda t: t.cancelled() or t.exception())
     bot = Bot(settings.telegram_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = build_dispatcher(settings, engine)
 
@@ -107,7 +108,7 @@ async def main() -> None:
         ]
     )
     me = await bot.get_me()
-    log.info("Bot @%s started (XTTS-v2, data in %s, max %d chars)", me.username, settings.data_dir, settings.max_text_chars)
+    log.info("Bot @%s started (Qwen3-TTS, data in %s, max %d chars)", me.username, settings.data_dir, settings.max_text_chars)
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:

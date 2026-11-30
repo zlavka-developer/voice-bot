@@ -1,9 +1,11 @@
-"""Voice cloning engine: XTTS-v2 running locally in a worker process.
+"""Voice cloning engine: Qwen3-TTS running locally in a worker process.
 
-* Voices are stored on disk: ``<voices_dir>/<telegram user id>.pt`` (speaker latents).
-* The model is downloaded from Hugging Face on first start into ``model_dir``.
-* All jobs go through one worker process, one at a time (CPU-bound anyway).
-* When idle for ``idle_unload_seconds`` the worker is stopped to free ~2.5 GB of RAM;
+* Voices are stored on disk: ``<voices_dir>/<telegram user id>.qwen.pt`` (cloning prompt).
+* The models are downloaded from Hugging Face on first start into ``models_dir``.
+* All jobs go through one worker process, one at a time (CPU-bound anyway); long texts are
+  split into sentence-sized chunks that are generated several at a time (batching is what
+  makes CPU inference fast enough).
+* When idle for ``idle_unload_seconds`` the worker is stopped to free ~5 GB of RAM;
   the next request starts it again (takes ~20-60 s to load the model).
 """
 
@@ -11,8 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import multiprocessing
+import os
 import re
+import shutil
 import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ProcessPoolExecutor
@@ -21,15 +26,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from . import xtts_worker
+from . import qwen_worker
 
 log = logging.getLogger(__name__)
 
-MODEL_REPO = "tts-hub/XTTS-v2"
-MODEL_FILES = ["config.json", "vocab.json", "model.pth", "speakers_xtts.pth", "mel_stats.pth"]
-SUPPORTED_LANGUAGES = {
-    "en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl", "cs", "ar", "zh-cn", "hu", "ko", "ja", "hi",
-}
+TTS_REPO = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"      # voice cloning model (Apache-2.0)
+WHISPER_REPO = "Systran/faster-whisper-small"   # transcribes the reference recording (MIT)
+READY_MARKER = ".download-complete"
+SUPPORTED_LANGUAGES = set(qwen_worker.LANGUAGES)
 
 ProgressCallback = Callable[[int, int], Awaitable[None]]
 
@@ -38,11 +42,27 @@ class EngineError(Exception):
     """Error with a message that can be shown to the user as-is."""
 
 
-# Max characters XTTS-v2 handles well in one generation (from its tokenizer's char_limits).
-CHAR_LIMITS = {
-    "en": 250, "de": 253, "fr": 273, "es": 239, "it": 213, "pt": 203, "pl": 224, "zh-cn": 82,
-    "ar": 166, "cs": 186, "ru": 182, "nl": 251, "tr": 226, "ja": 71, "hu": 224, "ko": 95, "hi": 150,
-}
+def effective_cpus() -> int:
+    """CPUs this process may really use: honours the container's CPU quota (cgroup), which
+    ``os.cpu_count()`` ignores — on a 48-core host with an 8-CPU quota, 48 threads would
+    spend most of their time throttled."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cpus = os.cpu_count() or 1
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()[:2]
+        if quota != "max":
+            cpus = min(cpus, max(1, math.ceil(int(quota) / int(period))))
+    except (OSError, ValueError):
+        pass
+    return max(1, cpus)
+
+
+# Characters per generated chunk: long enough for natural intonation, short enough to stay
+# stable and to batch well.
+CHAR_LIMITS = {"zh": 80, "zh-cn": 80, "ja": 80, "ko": 100}
+DEFAULT_CHAR_LIMIT = 200
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\s*\n+\s*")
 _CLAUSE_END = re.compile(r"(?<=[,;:])\s+|\s+(?=[—–-]\s)")
 
@@ -80,8 +100,8 @@ def _split_long(sentence: str, limit: int) -> list[str]:
 
 
 def split_text(text: str, language: str) -> list[str]:
-    """Split text into chunks XTTS can speak in one go, preferring sentence boundaries."""
-    limit = CHAR_LIMITS.get(language, 180)
+    """Split text into chunks the model can speak in one go, preferring sentence boundaries."""
+    limit = CHAR_LIMITS.get(language, DEFAULT_CHAR_LIMIT)
     sentences = [s.strip() for s in _SENTENCE_END.split(text) if s and s.strip()]
     pieces: list[str] = []
     for sentence in sentences:
@@ -97,24 +117,26 @@ def detect_language(text: str, default: str = "ru") -> str:
     return default
 
 
-class XttsEngine:
+class VoiceEngine:
     def __init__(
         self,
         *,
         voices_dir: Path,
-        model_dir: Path,
+        models_dir: Path,
         language: str = "auto",
         threads: int = 0,
+        batch_size: int = 4,
         idle_unload_seconds: int = 600,
-        speed: float = 1.0,
-        temperature: float = 0.75,
+        temperature: float = 0.9,
     ):
         self.voices_dir = voices_dir
-        self.model_dir = model_dir
+        self.models_dir = models_dir
+        self.tts_dir = models_dir / "qwen3-tts-0.6b"
+        self.whisper_dir = models_dir / "whisper-small"
         self.language = language
-        self.threads = threads
+        self.threads = threads or effective_cpus()
+        self.batch_size = max(1, batch_size)
         self.idle_unload_seconds = idle_unload_seconds
-        self.speed = speed
         self.temperature = temperature
 
         self._executor: ProcessPoolExecutor | None = None
@@ -128,7 +150,7 @@ class XttsEngine:
     # ------------------------------------------------------------------ lifecycle
 
     def start(self) -> None:
-        """Start downloading the model (if needed) and the idle watchdog."""
+        """Start downloading the models (if needed) and the idle watchdog."""
         if self._prepare_task is None:
             self._prepare_task = asyncio.create_task(self._prepare())
         if self._idle_task is None and self.idle_unload_seconds > 0:
@@ -141,22 +163,26 @@ class XttsEngine:
         self._shutdown_worker()
 
     def model_ready(self) -> bool:
-        return all((self.model_dir / f).is_file() for f in MODEL_FILES)
+        return all((d / READY_MARKER).is_file() for d in (self.tts_dir, self.whisper_dir))
 
     async def _prepare(self) -> None:
         if self.model_ready():
             return
-        log.info("Downloading XTTS-v2 model (~1.9 GB) into %s …", self.model_dir)
-        await asyncio.to_thread(self._download_model)
-        log.info("Model downloaded")
+        log.info("Downloading models (~3 GB) into %s …", self.models_dir)
+        await asyncio.to_thread(self._download_models)
+        log.info("Models downloaded")
 
-    def _download_model(self) -> None:
-        from huggingface_hub import hf_hub_download
+    def _download_models(self) -> None:
+        from huggingface_hub import snapshot_download
 
-        self.model_dir.mkdir(parents=True, exist_ok=True)
-        for name in MODEL_FILES:
-            if not (self.model_dir / name).is_file():
-                hf_hub_download(MODEL_REPO, name, local_dir=str(self.model_dir))
+        # Free the volume from the previous engine's model before downloading the new ones.
+        shutil.rmtree(self.models_dir / "xtts_v2", ignore_errors=True)
+        for repo, target in ((WHISPER_REPO, self.whisper_dir), (TTS_REPO, self.tts_dir)):
+            if (target / READY_MARKER).is_file():
+                continue
+            target.mkdir(parents=True, exist_ok=True)
+            snapshot_download(repo, local_dir=str(target))
+            (target / READY_MARKER).write_text(repo)
 
     async def wait_ready(self) -> None:
         self.start()
@@ -179,12 +205,12 @@ class XttsEngine:
 
     def _get_executor(self) -> ProcessPoolExecutor:
         if self._executor is None:
-            log.info("Starting TTS worker")
+            log.info("Starting TTS worker (%d threads)", self.threads)
             self._executor = ProcessPoolExecutor(
                 max_workers=1,
                 mp_context=multiprocessing.get_context("spawn"),
-                initializer=xtts_worker.init,
-                initargs=(str(self.model_dir), self.threads),
+                initializer=qwen_worker.init,
+                initargs=(str(self.tts_dir), str(self.whisper_dir), self.threads),
             )
         return self._executor
 
@@ -210,8 +236,10 @@ class XttsEngine:
             log.error("TTS worker crashed (out of memory?)")
             self._executor = None
             raise EngineError(
-                "Нейросеть аварийно завершилась (скорее всего, серверу не хватило памяти — нужно 6+ ГБ RAM)."
+                "Нейросеть аварийно завершилась (скорее всего, серверу не хватило памяти — нужно 7+ ГБ RAM)."
             ) from exc
+        except qwen_worker.VoiceError as exc:
+            raise EngineError(str(exc)) from exc
         finally:
             self._last_used = time.monotonic()
 
@@ -230,7 +258,7 @@ class XttsEngine:
     # ------------------------------------------------------------------ voices
 
     def _voice_path(self, user_id: int) -> Path:
-        return self.voices_dir / f"{user_id}.pt"
+        return self.voices_dir / f"{user_id}.qwen.pt"
 
     def has_voice(self, user_id: int) -> bool:
         return self._voice_path(user_id).is_file()
@@ -242,9 +270,19 @@ class XttsEngine:
             return True
         return False
 
-    async def clone(self, user_id: int, sample_wav: Path) -> None:
+    async def clone(self, user_id: int, sample_wav: Path) -> dict:
+        """Clone the voice in ``sample_wav`` (mono 24 kHz WAV). Returns info about the reference."""
         async with self._job():
-            await self._call(xtts_worker.make_voice, str(sample_wav), str(self._voice_path(user_id)))
+            return await self._call(qwen_worker.make_voice, str(sample_wav), str(self._voice_path(user_id)))
+
+    async def benchmark(self, batch_sizes: list[int]) -> None:
+        """Diagnostic (BENCHMARK_ON_START): log generation speed for the given batch sizes."""
+        try:
+            async with self._job():
+                for size in batch_sizes:
+                    await self._call(qwen_worker.benchmark, size)
+        except Exception:
+            log.exception("Benchmark failed")
 
     def language_for(self, text: str) -> str:
         if self.language in SUPPORTED_LANGUAGES:
@@ -265,15 +303,19 @@ class XttsEngine:
         language = self.language_for(text)
         async with self._job():
             chunks = split_text(text, language)
-            files: list[Path] = []
-            for i, chunk in enumerate(chunks, 1):
+            files = [workdir / f"chunk{i:04d}.wav" for i in range(1, len(chunks) + 1)]
+            for start in range(0, len(chunks), self.batch_size):
                 if on_progress:
-                    await on_progress(i - 1, len(chunks))
-                out = workdir / f"chunk{i:04d}.wav"
+                    await on_progress(start, len(chunks))
+                stop = start + self.batch_size
                 await self._call(
-                    xtts_worker.synthesize, str(voice), chunk, language, str(out), self.speed, self.temperature
+                    qwen_worker.synthesize_batch,
+                    str(voice),
+                    chunks[start:stop],
+                    language,
+                    [str(f) for f in files[start:stop]],
+                    self.temperature,
                 )
-                files.append(out)
             if on_progress:
                 await on_progress(len(chunks), len(chunks))
             return files

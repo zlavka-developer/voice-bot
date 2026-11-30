@@ -27,7 +27,7 @@ from aiogram.utils.chat_action import ChatActionSender
 from . import texts
 from .audio import AudioError, encode_chunks, extract_voice_sample
 from .config import Settings
-from .engine import EngineError, XttsEngine
+from .engine import EngineError, VoiceEngine
 
 log = logging.getLogger(__name__)
 
@@ -164,11 +164,11 @@ async def cmd_start(message: Message, settings: Settings) -> None:
     await message.answer(texts.start(settings.max_text_chars, settings.max_sample_seconds))
 
 
-async def cmd_voice(message: Message, engine: XttsEngine) -> None:
+async def cmd_voice(message: Message, engine: VoiceEngine) -> None:
     await message.answer(texts.voice_status(engine.has_voice(message.from_user.id)))
 
 
-async def cmd_delete(message: Message, engine: XttsEngine, bot_state: BotState) -> None:
+async def cmd_delete(message: Message, engine: VoiceEngine, bot_state: BotState) -> None:
     pending = bot_state.pop_pending(message.from_user.id)
     if pending:
         pending.cleanup()
@@ -253,7 +253,7 @@ async def on_consent_yes(
     callback: CallbackQuery,
     bot: Bot,
     settings: Settings,
-    engine: XttsEngine,
+    engine: VoiceEngine,
     bot_state: BotState,
 ) -> None:
     user = callback.from_user
@@ -271,11 +271,14 @@ async def on_consent_yes(
     try:
         status = await _show(callback, bot, texts.cloning(engine.loaded, engine.queue_length))
         try:
-            await engine.clone(user.id, pending.path)
+            info = await engine.clone(user.id, pending.path)
         except EngineError as exc:
             reply = f"⚠️ {exc}"
         else:
-            log.info("Cloned voice for user %s (%.0fs sample)", user.id, pending.duration)
+            log.info(
+                "Cloned voice for user %s (%.0f s sample, reference: %s s from %s s)",
+                user.id, pending.duration, info.get("ref_seconds"), info.get("ref_from"),
+            )
             reply = texts.cloned(settings.max_text_chars)
         await _safe_edit(status, reply)
     finally:
@@ -317,7 +320,7 @@ async def on_text(
     message: Message,
     bot: Bot,
     settings: Settings,
-    engine: XttsEngine,
+    engine: VoiceEngine,
     bot_state: BotState,
 ) -> None:
     user_id = message.from_user.id
@@ -345,7 +348,7 @@ async def on_text(
             async with ChatActionSender(bot=bot, chat_id=message.chat.id, action=action, interval=4.5):
                 chunks = await engine.synthesize(user_id, text, workdir, _Progress(status, len(text)))
                 out = workdir / ("result.ogg" if voice_message else "result.mp3")
-                await encode_chunks(chunks, out, voice_message)
+                await encode_chunks(chunks, out, voice_message, speed=settings.speed)
                 data = out.read_bytes()
                 if voice_message:
                     await message.reply_voice(BufferedInputFile(data, filename="voice.ogg"))

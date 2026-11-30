@@ -1,7 +1,7 @@
 """End-to-end tests of the bot logic: real handlers + real ffmpeg, Telegram faked.
 
 The voice engine is replaced by ``FakeEngine`` here so these tests run in seconds;
-``test_real_engine.py`` runs the same flow with the real XTTS-v2 model.
+``test_real_engine.py`` runs the same flow with the real Qwen3-TTS model.
 """
 
 from __future__ import annotations
@@ -95,7 +95,7 @@ class FakeTelegram(BaseSession):
 
 
 class FakeEngine:
-    """Same interface as XttsEngine; 'speaks' each sentence as a 1.5 s tone."""
+    """Same interface as VoiceEngine; 'speaks' each sentence as a 1.5 s tone."""
 
     def __init__(self, chunk_wav: Path) -> None:
         self.chunk_wav = chunk_wav
@@ -117,11 +117,12 @@ class FakeEngine:
             exc, self.fail_next = self.fail_next, None
             raise exc
 
-    async def clone(self, user_id: int, sample_wav: Path) -> None:
+    async def clone(self, user_id: int, sample_wav: Path) -> dict:
         self._maybe_fail()
         data = sample_wav.read_bytes()
         self.clone_calls.append((user_id, data[:4]))
         self.voices[user_id] = len(data)
+        return {"ref_seconds": 8.0, "ref_from": 0.0, "language": "ru", "ref_text": "пример"}
 
     async def synthesize(self, user_id: int, text: str, workdir: Path, on_progress: Any = None) -> list[Path]:
         self._maybe_fail()

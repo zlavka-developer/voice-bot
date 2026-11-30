@@ -1,9 +1,16 @@
-# PyTorch is installed separately (CPU build, see Dockerfile / README):
+# PyTorch and qwen-tts are installed separately (see Dockerfile / README):
 #   pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+#   pip install --no-deps qwen-tts==0.1.1      (--no-deps: skips its web-demo dependency gradio)
 aiogram>=3.20,<4
 python-dotenv>=1.0
-coqui-tts==0.28.0
-# XTTS-v2 generation breaks with transformers 5.x
-transformers>=4.57,<5
-# used by coqui-tts but not declared as its dependency
-six>=1.16
+# runtime dependencies of qwen-tts (voice cloning model)
+transformers==4.57.3
+accelerate==1.12.0
+librosa>=0.10
+soundfile>=0.12
+sox>=1.5
+onnxruntime>=1.17
+einops>=0.7
+# transcribes the reference recording
+faster-whisper>=1.1,<2
+huggingface_hub>=0.34,<1

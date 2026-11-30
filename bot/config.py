@@ -63,9 +63,11 @@ class Settings:
     # "audio" = mp3 file with a player, "voice" = Telegram voice message (ogg/opus).
     send_as: str = "audio"
     speed: float = 1.0
-    temperature: float = 0.75
-    # CPU threads for the neural network (0 = all cores).
+    temperature: float = 0.9
+    # CPU threads for the neural network (0 = all CPUs available to the container).
     threads: int = 0
+    # How many text chunks are generated at once (bigger = faster for long texts, more RAM).
+    batch_size: int = 4
     # Unload the model after this many minutes without requests (0 = keep loaded).
     idle_unload_minutes: int = 10
     # Telegram Bot API lets bots download files up to 20 MB.
@@ -76,8 +78,8 @@ class Settings:
         return self.data_dir / "voices"
 
     @property
-    def model_dir(self) -> Path:
-        return self.data_dir / "models" / "xtts_v2"
+    def models_dir(self) -> Path:
+        return self.data_dir / "models"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -100,12 +102,17 @@ class Settings:
             min_sample_seconds=_get_int("MIN_SAMPLE_SECONDS", 5),
             send_as=send_as,
             speed=_get_float("VOICE_SPEED", 1.0),
-            temperature=_get_float("VOICE_TEMPERATURE", 0.75),
+            temperature=_get_float("VOICE_TEMPERATURE", 0.9),
             threads=_get_int("TORCH_THREADS", 0),
+            batch_size=_get_int("TTS_BATCH_SIZE", 4),
             idle_unload_minutes=_get_int("IDLE_UNLOAD_MINUTES", 10),
         )
         if settings.max_text_chars < 1:
             raise ConfigError("MAX_TEXT_CHARS должно быть больше 0")
+        if not 1 <= settings.batch_size <= 16:
+            raise ConfigError("TTS_BATCH_SIZE должно быть от 1 до 16")
+        if not 0.5 <= settings.speed <= 2.0:
+            raise ConfigError("VOICE_SPEED должно быть от 0.5 до 2.0")
         if settings.min_sample_seconds >= settings.max_sample_seconds:
             raise ConfigError("MIN_SAMPLE_SECONDS должно быть меньше MAX_SAMPLE_SECONDS")
         return settings

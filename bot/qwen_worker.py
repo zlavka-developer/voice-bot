@@ -1,0 +1,325 @@
+"""Code that runs inside the separate TTS worker process.
+
+Voice cloning with Qwen3-TTS (0.6B "Base" model, Apache-2.0) on CPU, plus Whisper to find and
+transcribe the cleanest part of the user's recording (the model clones best when it gets a
+short reference clip *and* its exact text).
+
+The heavy models live only in this process, so the Telegram bot stays responsive and the
+memory is freed by stopping the worker when nobody has used the bot for a while.
+Nothing heavy is imported at module level: the main process imports this module only to
+reference the functions.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from typing import Any
+
+log = logging.getLogger("tts-worker")
+
+SAMPLE_RATE = 24000
+FRAME_RATE = 12.5            # audio frames (tokens) per second of speech
+CONTEXT_FRAMES = 25          # reference frames given to the audio decoder as left context
+CHARS_PER_SECOND = 15.0      # typical speaking rate, used only for sanity limits
+MIN_SPEAKER_SIMILARITY = 0.45
+
+LANGUAGES = {
+    "ru": "Russian", "en": "English", "de": "German", "fr": "French", "es": "Spanish",
+    "it": "Italian", "pt": "Portuguese", "ja": "Japanese", "ko": "Korean", "zh": "Chinese",
+    "zh-cn": "Chinese",
+}
+
+_model: Any = None
+_whisper_dir: str = ""
+_threads: int = 0
+_voice_cache: dict[tuple[str, float], dict] = {}
+
+
+class VoiceError(Exception):
+    """Problem with the user's recording; the message is shown to the user."""
+
+
+def _rss_mb() -> int:
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return -1
+
+
+def init(model_dir: str, whisper_dir: str, threads: int) -> None:
+    """Process-pool initializer: load the model once per worker process."""
+    global _model, _whisper_dir, _threads
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    import warnings
+
+    warnings.filterwarnings("ignore")
+    logging.getLogger("sox").setLevel(logging.ERROR)
+    import torch
+
+    if threads > 0:
+        torch.set_num_threads(threads)
+    _threads = torch.get_num_threads()
+    _whisper_dir = whisper_dir
+
+    started = time.time()
+    from qwen_tts import Qwen3TTSModel
+
+    from .qwen_fast import install_fast_code_predictor, shrink_text_embedding
+
+    model = Qwen3TTSModel.from_pretrained(model_dir, device_map="cpu", dtype=torch.float32)
+    shrink_text_embedding(model)
+    install_fast_code_predictor(model)
+    _model = model
+    import gc
+
+    gc.collect()
+    log.info("Qwen3-TTS loaded in %.0f s (%d threads, %d MB RAM)", time.time() - started, _threads, _rss_mb())
+
+
+def ping() -> bool:
+    return _model is not None
+
+
+# --------------------------------------------------------------------------- cloning
+
+
+def _transcribe(wav_24k: Any) -> tuple[list, str]:
+    """Word-level transcript of the recording. Returns (words, language code)."""
+    import librosa
+    from faster_whisper import WhisperModel
+
+    from .reference import Word
+
+    audio = librosa.resample(wav_24k, orig_sr=SAMPLE_RATE, target_sr=16000)
+    whisper = WhisperModel(_whisper_dir, device="cpu", compute_type="int8", cpu_threads=_threads)
+    try:
+        segments, info = whisper.transcribe(
+            audio,
+            beam_size=5,
+            word_timestamps=True,
+            vad_filter=True,
+            condition_on_previous_text=False,
+        )
+        words: list[Word] = []
+        for seg in segments:
+            if seg.no_speech_prob > 0.6 and seg.avg_logprob < -1.0:
+                continue          # most likely not speech at all
+            for w in seg.words or []:
+                words.append(Word(float(w.start), float(w.end), w.word, float(w.probability)))
+        return words, info.language
+    finally:
+        del whisper
+
+
+def make_voice(sample_wav: str, out_path: str) -> dict:
+    """Build the cloning prompt from a recording and save it. Returns info for logging."""
+    import soundfile as sf
+    import torch
+
+    from .reference import pick_reference_window, window_text
+
+    started = time.time()
+    wav, sr = sf.read(sample_wav, dtype="float32", always_2d=True)
+    wav = wav.mean(axis=1)
+    if sr != SAMPLE_RATE:
+        raise ValueError(f"expected {SAMPLE_RATE} Hz sample, got {sr}")
+
+    words, language = _transcribe(wav)
+    picked = pick_reference_window(words)
+    if picked is None:
+        raise VoiceError(
+            "Не удалось расслышать речь в записи. Пришлите запись, где человек чётко говорит "
+            "хотя бы 5–10 секунд, без громкой музыки."
+        )
+    words = [w for w in words if w.text.strip()]
+    i, j = picked
+    t0 = max(0.0, words[i].start - 0.15)
+    t1 = min(len(wav) / sr, words[j].end + 0.25)
+    clip = wav[int(t0 * sr) : int(t1 * sr)]
+    text = window_text(words, i, j)
+    if len(clip) < 2 * sr or len(text) < 8:
+        raise VoiceError(
+            "В записи слишком мало разборчивой речи. Пришлите запись, где человек говорит "
+            "хотя бы 5–10 секунд подряд."
+        )
+
+    with torch.inference_mode():
+        item = _model.create_voice_clone_prompt(ref_audio=(clip, sr), ref_text=text)[0]
+    voice = {
+        "version": 1,
+        "ref_code": item.ref_code.cpu(),
+        "spk": item.ref_spk_embedding.cpu(),
+        "ref_text": text,
+        "ref_seconds": len(clip) / sr,
+        "language": language,
+    }
+    tmp = out_path + ".tmp"
+    torch.save(voice, tmp)
+    os.replace(tmp, out_path)
+    info = {
+        "ref_seconds": round(len(clip) / sr, 1),
+        "ref_from": round(t0, 1),
+        "language": language,
+        "ref_text": text,
+        "seconds_taken": round(time.time() - started, 1),
+    }
+    log.info("Voice made: %s", {k: v for k, v in info.items() if k != "ref_text"})
+    return info
+
+
+# --------------------------------------------------------------------------- speaking
+
+
+def _load_voice(path: str) -> dict:
+    import torch
+
+    key = (path, os.path.getmtime(path))
+    if key not in _voice_cache:
+        if len(_voice_cache) > 32:
+            _voice_cache.clear()
+        _voice_cache[key] = torch.load(path, map_location="cpu", weights_only=True)
+    return _voice_cache[key]
+
+
+def expected_frames(text: str) -> float:
+    return max(10.0, len(text) / CHARS_PER_SECOND * FRAME_RATE)
+
+
+def frame_cap(text: str) -> int:
+    """Upper bound on generated frames: beyond this the model is rambling, not reading."""
+    return int(expected_frames(text) * 2.3) + 38
+
+
+def frames_ok(text: str, frames: int) -> bool:
+    if frames >= frame_cap(text):
+        return False
+    return not (len(text) > 20 and frames < expected_frames(text) * 0.35)
+
+
+def _generate(texts: list[str], voice: dict, language: str, icl: bool, temperature: float) -> list:
+    m = _model
+    n = len(texts)
+    input_ids = m._tokenize_texts([m._build_assistant_text(t) for t in texts])
+    if icl:
+        ref_ids = [m._tokenize_texts([m._build_ref_text(voice["ref_text"])])[0] for _ in range(n)]
+        ref_codes = [voice["ref_code"]] * n
+    else:
+        ref_ids = [None] * n
+        ref_codes = [None] * n
+    prompt = {
+        "ref_code": ref_codes,
+        "ref_spk_embedding": [voice["spk"]] * n,
+        "x_vector_only_mode": [not icl] * n,
+        "icl_mode": [icl] * n,
+    }
+    kwargs = m._merge_generate_kwargs(
+        temperature=temperature,
+        subtalker_temperature=temperature,
+        max_new_tokens=max(frame_cap(t) for t in texts),
+    )
+    codes, _ = m.model.generate(
+        input_ids=input_ids,
+        ref_ids=ref_ids,
+        voice_clone_prompt=prompt,
+        languages=[language] * n,
+        non_streaming_mode=False,
+        **kwargs,
+    )
+    return codes
+
+
+def _decode(codes: Any, voice: dict, icl: bool) -> Any:
+    """Audio codes -> waveform. In ICL mode the tail of the reference is used as left context
+    (the model's own chunked decoder uses the same 25-frame context) and then cut off."""
+    import torch
+
+    tokenizer = _model.model.speech_tokenizer
+    context = voice["ref_code"][-CONTEXT_FRAMES:] if icl else None
+    full = torch.cat([context.to(codes.device), codes], dim=0) if context is not None else codes
+    wavs, sr = tokenizer.decode([{"audio_codes": full}])
+    wav = wavs[0]
+    if context is not None:
+        wav = wav[int(len(context) / len(full) * len(wav)) :]
+    return wav
+
+
+def _similarity(wav: Any, voice: dict) -> float:
+    """Cosine similarity between the generated audio's speaker embedding and the reference's."""
+    import torch
+
+    emb = _model.model.extract_speaker_embedding(audio=wav, sr=SAMPLE_RATE)
+    return float(torch.nn.functional.cosine_similarity(emb.flatten().float(), voice["spk"].flatten().float(), dim=0))
+
+
+def synthesize_batch(
+    voice_path: str, texts: list[str], language: str, out_wavs: list[str], temperature: float
+) -> list[dict]:
+    """Speak several text chunks at once with the given voice (batching is much faster on CPU).
+
+    Every result is sanity-checked (length and voice similarity); a chunk that fails is
+    regenerated on its own, and as a last resort without the reference transcript.
+    """
+    import soundfile as sf
+    import torch
+
+    voice = _load_voice(voice_path)
+    lang = LANGUAGES.get(language, "Auto")
+    started = time.time()
+    with torch.inference_mode():
+        codes = _generate(texts, voice, lang, True, temperature)
+        results: list[dict] = []
+        for text, code, out in zip(texts, codes, out_wavs):
+            mode, attempts = "icl", 1
+            wav = _decode(code, voice, True) if len(code) else None
+            sim = _similarity(wav, voice) if wav is not None and len(wav) > SAMPLE_RATE // 2 else -1.0
+            ok = wav is not None and frames_ok(text, len(code)) and sim >= MIN_SPEAKER_SIMILARITY
+            for icl in (True, False):
+                if ok:
+                    break
+                attempts += 1
+                log.warning("Chunk failed checks (frames=%d, sim=%.2f) — retrying (%s)", len(code), sim,
+                            "same mode" if icl else "voice-embedding-only mode")
+                code = _generate([text], voice, lang, icl, temperature)[0]
+                mode = "icl" if icl else "xvec"
+                wav = _decode(code, voice, icl) if len(code) else None
+                sim = _similarity(wav, voice) if wav is not None and len(wav) > SAMPLE_RATE // 2 else -1.0
+                ok = wav is not None and frames_ok(text, len(code)) and (sim >= MIN_SPEAKER_SIMILARITY or not icl)
+            if wav is None:
+                raise RuntimeError("model produced no audio")
+            sf.write(out, wav, SAMPLE_RATE, subtype="PCM_16")
+            results.append({"seconds": len(wav) / SAMPLE_RATE, "attempts": attempts, "mode": mode,
+                            "sim": round(sim, 3), "ok": ok})
+    audio = sum(r["seconds"] for r in results)
+    took = time.time() - started
+    log.info("Batch of %d: %.1f s audio in %.1f s (x%.2f realtime), %d MB RAM, sims=%s",
+             len(texts), audio, took, took / max(audio, 0.1), _rss_mb(), [r["sim"] for r in results])
+    return results
+
+
+def benchmark(batch_size: int) -> dict:
+    """Diagnostic: time one batch with a synthetic voice (no recording needed)."""
+    import torch
+
+    # The synthetic voice may ramble up to the frame cap; that is fine, only the speed matters.
+    texts = ["Вчера вечером мы долго гуляли по набережной и разговаривали обо всём на свете."] * batch_size
+    dim = _model.model.talker.config.hidden_size
+    voice = {"spk": torch.zeros(dim), "ref_code": None, "ref_text": ""}
+    started = time.time()
+    with torch.inference_mode():
+        codes = _generate(texts, voice, "Russian", False, 0.9)
+        t_lm = time.time() - started
+        for code in codes:
+            _decode(code, voice, False)
+    took = time.time() - started
+    audio = sum(len(c) for c in codes) / FRAME_RATE
+    result = {"batch": batch_size, "audio_s": round(audio, 1), "took_s": round(took, 1), "lm_s": round(t_lm, 1),
+              "x_realtime": round(took / max(audio, 0.1), 2), "chars_per_s": round(sum(map(len, texts)) / took, 1),
+              "rss_mb": _rss_mb(), "threads": _threads}
+    log.info("Benchmark: %s", result)
+    return result

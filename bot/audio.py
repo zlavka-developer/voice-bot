@@ -40,7 +40,8 @@ async def probe_duration(path: Path) -> float:
 
 
 async def extract_voice_sample(src: Path, dst: Path, max_seconds: int) -> float:
-    """Extract the first audio track of ``src`` into a mono 24 kHz 16-bit WAV at ``dst``.
+    """Extract the first audio track of ``src`` into a mono 24 kHz 16-bit WAV at ``dst``
+    (24 kHz is what the cloning model works with).
 
     Only the first ``max_seconds`` are kept. Returns the duration of the sample in seconds.
     """
@@ -67,8 +68,10 @@ async def extract_voice_sample(src: Path, dst: Path, max_seconds: int) -> float:
     return await probe_duration(dst)
 
 
-async def encode_chunks(chunks: list[Path], out: Path, voice_message: bool) -> None:
-    """Join WAV chunks and encode them as mp3 (audio) or OGG/Opus (Telegram voice message)."""
+async def encode_chunks(chunks: list[Path], out: Path, voice_message: bool, speed: float = 1.0) -> None:
+    """Join WAV chunks and encode them as mp3 (audio) or OGG/Opus (Telegram voice message).
+
+    ``speed`` changes the tempo without changing the pitch (1.0 = as generated)."""
     if not chunks:
         raise AudioError("Не получилось озвучить текст.")
     listing = out.with_suffix(".txt")
@@ -81,6 +84,7 @@ async def encode_chunks(chunks: list[Path], out: Path, voice_message: bool) -> N
     code, _, err = await _run(
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
         "-f", "concat", "-safe", "0", "-i", str(listing),
+        *(["-af", f"atempo={speed:.3f}"] if abs(speed - 1.0) > 0.01 else []),
         "-ac", "1", *codec, str(out),
     )
     if code != 0 or not out.exists():

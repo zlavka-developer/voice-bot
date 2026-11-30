@@ -1,7 +1,9 @@
-"""The real XTTS-v2 model, end to end through the Telegram handlers.
+"""The real Qwen3-TTS + Whisper models, end to end through the Telegram handlers.
 
-Slow (loads a ~1.9 GB model, runs on CPU). Skipped unless the model files are present:
-set XTTS_MODEL_DIR or put them in .models/xtts_v2 (see README).
+Slow (loads ~3 GB of models, runs on CPU). Skipped unless the models are present:
+set VOICE_BOT_MODELS_DIR or put them in .models/ (qwen3-tts-0.6b, whisper-small).
+The reference "recording" is real speech when VOICE_BOT_TEST_SPEECH points to a WAV file;
+otherwise the test only checks that a tone is rejected as "no speech".
 """
 
 from __future__ import annotations
@@ -15,14 +17,16 @@ from aiogram.methods import SendAudio
 from bot.__main__ import build_engine
 from bot.audio import probe_duration
 from bot.config import Settings
-from bot.engine import MODEL_FILES, detect_language
+from bot.engine import detect_language
 
 from .test_flow import USER_ID, Harness
 
-MODEL_DIR = Path(os.getenv("XTTS_MODEL_DIR", Path(__file__).parent.parent / ".models" / "xtts_v2"))
-pytestmark = pytest.mark.skipif(
-    not all((MODEL_DIR / f).is_file() for f in MODEL_FILES), reason=f"XTTS model not found in {MODEL_DIR}"
-)
+MODELS_DIR = Path(os.getenv("VOICE_BOT_MODELS_DIR", Path(__file__).parent.parent / ".models"))
+SPEECH = os.getenv("VOICE_BOT_TEST_SPEECH", "")
+have_models = (MODELS_DIR / "qwen3-tts-0.6b" / "model.safetensors").is_file() and (
+    MODELS_DIR / "whisper-small" / "model.bin"
+).is_file()
+needs_models = pytest.mark.skipif(not have_models, reason=f"models not found in {MODELS_DIR}")
 
 
 def test_detect_language() -> None:
@@ -32,21 +36,43 @@ def test_detect_language() -> None:
     assert detect_language("12345") == "ru"
 
 
-async def test_clone_and_speak_with_real_model(tmp_path: Path, video_with_audio: Path) -> None:
+def make_harness(tmp_path: Path) -> tuple[Harness, Settings]:
     settings = Settings(telegram_token="42:TEST", data_dir=tmp_path / "data", idle_unload_minutes=0)
     engine = build_engine(settings)
-    engine.model_dir = MODEL_DIR  # use the already-downloaded model
-    h = Harness(settings, engine)
+    engine.tts_dir = MODELS_DIR / "qwen3-tts-0.6b"      # use the already-downloaded models
+    engine.whisper_dir = MODELS_DIR / "whisper-small"
+    engine.model_ready = lambda: True                   # type: ignore[method-assign]
+    return Harness(settings, engine), settings
+
+
+@needs_models
+async def test_recording_without_speech_is_rejected(tmp_path: Path, video_with_audio: Path) -> None:
+    h, settings = make_harness(tmp_path)
     try:
-        await h.send_video(video_with_audio)
+        await h.send_video(video_with_audio)            # the "voice" in this video is a pure tone
+        await h.press("consent:yes")
+        assert "расслышать речь" in h.tg.last_text() or "мало разборчивой речи" in h.tg.last_text(), h.tg.texts()
+        assert not list(settings.voices_dir.glob("*.pt"))
+    finally:
+        await h.engine.close()
+
+
+@needs_models
+@pytest.mark.skipif(not SPEECH, reason="set VOICE_BOT_TEST_SPEECH to a WAV with real speech")
+async def test_clone_and_speak_with_real_model(tmp_path: Path) -> None:
+    h, settings = make_harness(tmp_path)
+    try:
+        await h.send_voice(Path(SPEECH))
         await h.press("consent:yes")
         assert "Голос клонирован" in h.tg.last_text(), h.tg.texts()
-        assert (settings.voices_dir / f"{USER_ID}.pt").is_file()
+        assert (settings.voices_dir / f"{USER_ID}.qwen.pt").is_file()
 
-        await h.send_text("Привет! Это проверка. Голос должен звучать.")
+        await h.send_text("Привет! Это проверка. Голос должен звучать похоже. А это уже третье предложение.")
         [audio] = h.tg.of(SendAudio)
         out = tmp_path / "result.mp3"
         out.write_bytes(audio.audio.data)
-        assert 1.5 < await probe_duration(out) < 15
+        assert 3 < await probe_duration(out) < 25
+        if os.getenv("VOICE_BOT_KEEP_RESULT"):
+            Path(os.environ["VOICE_BOT_KEEP_RESULT"]).write_bytes(audio.audio.data)
     finally:
-        await engine.close()
+        await h.engine.close()
