@@ -193,6 +193,45 @@ def _longest_quiet_run(env: np.ndarray, lo: int, hi: int, thr: float) -> tuple[i
     return best_start, best_len
 
 
+def room_tone(wav: np.ndarray, sr: int, n: int, seed: int = 0) -> np.ndarray:
+    """``n`` samples of the clip's own background sound, to fill a pause.
+
+    Pure digital silence in the middle of speech that has a faint background (any cloned
+    voice carries the room of its reference) is heard as the sound cutting out. Instead,
+    the quiet frames of the clip are measured and noise with the same spectrum and level is
+    generated (5 ms fade in/out, so joining it to speech never clicks).
+    """
+    if n <= 0:
+        return np.zeros(0, dtype=np.float32)
+    hop = max(1, int(0.01 * sr))
+    env = rms_envelope(wav, sr)
+    if len(env) == 0:
+        return np.zeros(n, dtype=np.float32)
+    floor = float(np.percentile(env, 10))
+    quiet = np.flatnonzero(env <= max(floor * 1.6, 1e-6))
+    pool = np.concatenate([wav[i * hop : i * hop + hop] for i in quiet if i * hop + hop <= len(wav)] or [np.zeros(0)])
+    level = float(np.sqrt(np.mean(np.square(pool, dtype=np.float64)))) if len(pool) else 0.0
+    if level < 1e-5:
+        return np.zeros(n, dtype=np.float32)
+    nfft = 512
+    if len(pool) >= nfft:
+        frames = np.lib.stride_tricks.sliding_window_view(pool, nfft)[:: nfft // 2] * np.hanning(nfft)
+        psd = np.mean(np.abs(np.fft.rfft(frames, axis=1)) ** 2, axis=0)
+    else:
+        psd = np.ones(nfft // 2 + 1)
+    kernel = np.roll(np.fft.irfft(np.sqrt(psd), nfft), nfft // 2) * np.hanning(nfft)
+    rng = np.random.default_rng(seed)
+    white = rng.standard_normal(n + nfft)
+    tone = np.convolve(white, kernel, mode="same")[nfft // 2 : nfft // 2 + n]
+    tone *= level / max(float(np.sqrt(np.mean(tone**2))), 1e-12)
+    fade = min(int(0.005 * sr), n // 2)
+    if fade:
+        ramp = np.linspace(0.0, 1.0, fade)
+        tone[:fade] *= ramp
+        tone[-fade:] *= ramp[::-1]
+    return tone.astype(np.float32)
+
+
 def trim_silence(wav: np.ndarray, sr: int, keep: float = 0.03) -> np.ndarray:
     """Remove leading/trailing silence, keeping ``keep`` seconds of margin."""
     hop = 0.01
@@ -284,14 +323,14 @@ def enforce_pauses(
         return wav, stats
     out = wav.astype(np.float32, copy=True)
     fade_n = max(1, int(fade * sr))
-    for position, n_silence, through_sound in sorted(inserts, reverse=True):
+    for k, (position, n_silence, through_sound) in enumerate(sorted(inserts, reverse=True)):
         left, right = out[:position].copy(), out[position:].copy()
         if through_sound:                               # soften the cut so it does not click
             n = min(fade_n, len(left), len(right))
             if n:
                 left[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)
                 right[:n] *= np.linspace(0.0, 1.0, n, dtype=np.float32)
-        out = np.concatenate([left, np.zeros(n_silence, dtype=np.float32), right])
+        out = np.concatenate([left, room_tone(wav, sr, n_silence, seed=k), right])
     stats["added_s"] = round(stats["added_s"], 2)
     return out, stats
 

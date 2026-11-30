@@ -190,3 +190,24 @@ def test_trim_silence() -> None:
     assert 0.3 <= len(trimmed) / SR <= 0.42
     assert np.max(np.abs(trimmed)) > 0.2
     assert np.array_equal(trim_silence(np.zeros(SR, np.float32), SR), np.zeros(SR, np.float32))
+
+
+def test_inserted_pauses_carry_room_tone_not_digital_silence() -> None:
+    from bot.pauses import room_tone
+
+    rng = np.random.default_rng(1)
+    wav, timed = speech(["раз", "два", "три"], gaps=[0.02, 0.02])
+    wav = wav + 0.003 * rng.standard_normal(len(wav)).astype(np.float32)   # faint room background
+    out, stats = enforce_pauses(wav, SR, "раз, два три", timed, SETTINGS)
+    assert stats["extended"] == 1
+    hop = int(0.01 * SR)
+    frames = out[: len(out) // hop * hop].reshape(-1, hop)
+    rms = np.sqrt((frames**2).mean(1))
+    assert (rms < 1e-4).sum() == 0                                         # no dropouts anywhere
+    floor = np.sqrt(np.mean((0.003 * rng.standard_normal(SR)) ** 2))
+    quiet = rms[rms < 0.02]
+    assert 0.5 * floor < np.median(quiet) < 2.0 * floor                    # pauses sound like the room
+
+    tone = room_tone(wav, SR, SR // 2)
+    assert len(tone) == SR // 2 and abs(tone[0]) < 1e-3 and abs(tone[-1]) < 1e-3   # faded ends: no click
+    assert np.array_equal(room_tone(np.zeros(SR, np.float32), SR, 100), np.zeros(100, np.float32))

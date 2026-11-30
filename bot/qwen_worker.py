@@ -339,7 +339,7 @@ def synthesize_batch(
     import soundfile as sf
     import torch
 
-    from .pauses import PauseSettings, enforce_pauses, trim_silence
+    from .pauses import PauseSettings, enforce_pauses, room_tone, trim_silence
 
     voice = _load_voice(voice_path)
     lang = LANGUAGES.get(language, "Auto")
@@ -378,7 +378,7 @@ def synthesize_batch(
                 wav = trim_silence(wav, SAMPLE_RATE)
                 tail = settings.for_kind(kind)
                 if tail > 0:
-                    wav = np.concatenate([wav, np.zeros(int(tail * SAMPLE_RATE), dtype=np.float32)])
+                    wav = np.concatenate([wav, room_tone(wav, SAMPLE_RATE, int(tail * SAMPLE_RATE))])
             sf.write(out, wav, SAMPLE_RATE, subtype="PCM_16")
             results.append({"seconds": len(wav) / SAMPLE_RATE, "attempts": attempts, "mode": best["mode"],
                             "sim": round(best["sim"], 3), "words": round(best["ratio"], 2), "ok": best["ok"],
