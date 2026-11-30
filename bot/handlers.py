@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import shutil
 import tempfile
@@ -11,7 +10,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-import aiohttp
 from aiogram import BaseMiddleware, Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
@@ -27,14 +25,14 @@ from aiogram.types import (
 from aiogram.utils.chat_action import ChatActionSender
 
 from . import texts
-from .audio import AudioError, extract_voice_sample, mp3_to_ogg_opus
+from .audio import AudioError, encode_chunks, extract_voice_sample
 from .config import Settings
-from .elevenlabs import ElevenLabsClient, ElevenLabsError
-from .voices import VoiceRegistry
+from .engine import EngineError, XttsEngine
 
 log = logging.getLogger(__name__)
 
 PENDING_TTL_SECONDS = 30 * 60
+PROGRESS_EDIT_INTERVAL = 4.0  # seconds between progress message edits
 MEDIA_EXTENSIONS = {
     ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp",
     ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".flac", ".wma", ".amr",
@@ -166,17 +164,15 @@ async def cmd_start(message: Message, settings: Settings) -> None:
     await message.answer(texts.start(settings.max_text_chars, settings.max_sample_seconds))
 
 
-async def cmd_voice(message: Message, registry: VoiceRegistry) -> None:
-    voice_id = await registry.get(message.from_user.id)
-    await message.answer(texts.voice_status(voice_id is not None))
+async def cmd_voice(message: Message, engine: XttsEngine) -> None:
+    await message.answer(texts.voice_status(engine.has_voice(message.from_user.id)))
 
 
-async def cmd_delete(message: Message, registry: VoiceRegistry, bot_state: BotState) -> None:
+async def cmd_delete(message: Message, engine: XttsEngine, bot_state: BotState) -> None:
     pending = bot_state.pop_pending(message.from_user.id)
     if pending:
         pending.cleanup()
-    count = await registry.delete(message.from_user.id)
-    await message.answer(texts.deleted(count))
+    await message.answer(texts.deleted(engine.delete_voice(message.from_user.id)))
 
 
 # --------------------------------------------------------------------------- voice sample
@@ -211,7 +207,7 @@ async def on_media(message: Message, bot: Bot, settings: Settings, bot_state: Bo
                 return
             raise
 
-        sample = workdir / "sample.mp3"
+        sample = workdir / "sample.wav"
         try:
             duration = await extract_voice_sample(src, sample, settings.max_sample_seconds)
         except AudioError as exc:
@@ -257,7 +253,7 @@ async def on_consent_yes(
     callback: CallbackQuery,
     bot: Bot,
     settings: Settings,
-    registry: VoiceRegistry,
+    engine: XttsEngine,
     bot_state: BotState,
 ) -> None:
     user = callback.from_user
@@ -273,20 +269,11 @@ async def on_consent_yes(
 
     bot_state.busy.add(user.id)
     try:
-        status = await _show(callback, bot, texts.CLONING)
-        label = f"@{user.username}" if user.username else f"id {user.id}"
+        status = await _show(callback, bot, texts.cloning(engine.loaded, engine.queue_length))
         try:
-            await registry.replace(
-                user.id,
-                pending.path,
-                label=label,
-                remove_background_noise=settings.remove_background_noise,
-            )
-        except ElevenLabsError as exc:
-            reply = texts.elevenlabs_error(exc)
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            log.exception("Network error while cloning")
-            reply = texts.NETWORK_ERROR
+            await engine.clone(user.id, pending.path)
+        except EngineError as exc:
+            reply = f"⚠️ {exc}"
         else:
             log.info("Cloned voice for user %s (%.0fs sample)", user.id, pending.duration)
             reply = texts.cloned(settings.max_text_chars)
@@ -303,12 +290,34 @@ async def on_unknown_command(message: Message) -> None:
     await message.answer(texts.UNKNOWN_COMMAND)
 
 
+class _Progress:
+    """Edits the status message with "3/12" style progress, at most every few seconds."""
+
+    def __init__(self, status: Message, length: int):
+        self.status = status
+        self.length = length
+        self.last_edit = 0.0
+        self.last_text = ""
+
+    async def __call__(self, done: int, total: int) -> None:
+        now = time.monotonic()
+        if total <= 1 or done == total or now - self.last_edit < PROGRESS_EDIT_INTERVAL:
+            return
+        text = texts.progress(self.length, done, total)
+        if text == self.last_text:
+            return
+        self.last_edit, self.last_text = now, text
+        try:
+            await self.status.edit_text(text)
+        except TelegramBadRequest:
+            pass
+
+
 async def on_text(
     message: Message,
     bot: Bot,
     settings: Settings,
-    registry: VoiceRegistry,
-    elevenlabs: ElevenLabsClient,
+    engine: XttsEngine,
     bot_state: BotState,
 ) -> None:
     user_id = message.from_user.id
@@ -319,55 +328,41 @@ async def on_text(
     if len(text) > settings.max_text_chars:
         await message.answer(texts.text_too_long(len(text), settings.max_text_chars))
         return
+    if not engine.has_voice(user_id):
+        await message.answer(texts.NO_VOICE)
+        return
     if user_id in bot_state.busy:
         await message.answer(texts.BUSY)
         return
 
     bot_state.busy.add(user_id)
+    workdir = Path(tempfile.mkdtemp(prefix=f"voicebot-tts-{user_id}-"))
     try:
-        voice_id = await registry.get(user_id)
-        if voice_id is None:
-            await message.answer(texts.NO_VOICE)
-            return
-
-        status = await message.reply(texts.generating(len(text)))
-        action = "record_voice" if settings.send_as == "voice" else "upload_document"
+        status = await message.reply(texts.generating(len(text), engine.loaded, engine.queue_length))
+        voice_message = settings.send_as == "voice"
+        action = "record_voice" if voice_message else "upload_document"
         try:
-            async with ChatActionSender(bot=bot, chat_id=message.chat.id, action=action):
-                audio = await elevenlabs.text_to_speech(
-                    voice_id,
-                    text,
-                    model_id=settings.model_id,
-                    output_format=settings.output_format,
-                    voice_settings=settings.voice_settings,
-                )
-                if settings.send_as == "voice":
-                    ogg = await mp3_to_ogg_opus(audio)
-                    await message.reply_voice(BufferedInputFile(ogg, filename="voice.ogg"))
+            async with ChatActionSender(bot=bot, chat_id=message.chat.id, action=action, interval=4.5):
+                chunks = await engine.synthesize(user_id, text, workdir, _Progress(status, len(text)))
+                out = workdir / ("result.ogg" if voice_message else "result.mp3")
+                await encode_chunks(chunks, out, voice_message)
+                data = out.read_bytes()
+                if voice_message:
+                    await message.reply_voice(BufferedInputFile(data, filename="voice.ogg"))
                 else:
                     await message.reply_audio(
-                        BufferedInputFile(audio, filename="voice.mp3"),
+                        BufferedInputFile(data, filename="voice.mp3"),
                         title=_audio_title(text),
                         performer="Клон голоса",
                     )
-        except ElevenLabsError as exc:
-            if exc.http_status == 404 or (exc.code or "").lower() == "voice_not_found":
-                registry.forget(user_id)
-                await _safe_edit(status, texts.VOICE_GONE)
-            else:
-                await _safe_edit(status, texts.elevenlabs_error(exc))
-            return
-        except AudioError as exc:
+        except (EngineError, AudioError) as exc:
             await _safe_edit(status, f"⚠️ {exc}")
-            return
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            log.exception("Network error during TTS")
-            await _safe_edit(status, texts.NETWORK_ERROR)
             return
         await _safe_delete(status)
         log.info("Voiced %d chars for user %s", len(text), user_id)
     finally:
         bot_state.busy.discard(user_id)
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 async def on_other(message: Message) -> None:
@@ -379,11 +374,8 @@ async def on_other(message: Message) -> None:
 
 async def on_error(event: ErrorEvent) -> None:
     exc = event.exception
-    if isinstance(exc, ElevenLabsError):
-        reply = texts.elevenlabs_error(exc)
-    elif isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError)):
-        log.warning("Network error: %r", exc)
-        reply = texts.NETWORK_ERROR
+    if isinstance(exc, (EngineError, AudioError)):
+        reply = f"⚠️ {exc}"
     else:
         log.error("Unhandled error", exc_info=exc)
         reply = texts.INTERNAL_ERROR

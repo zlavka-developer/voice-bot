@@ -5,15 +5,23 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    DATA_DIR=/data
 
 WORKDIR /app
+
+# CPU-only PyTorch (~200 MB instead of several GB of CUDA libraries)
+RUN pip install --no-cache-dir torch==2.8.0 torchaudio==2.8.0 \
+        --index-url https://download.pytorch.org/whl/cpu
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY bot ./bot
 
-RUN useradd --create-home --uid 1000 bot
-USER bot
+# Cloned voices and the XTTS-v2 model (~1.9 GB, downloaded on first start) live in
+# /data — mount a persistent volume there so they survive restarts and redeploys.
+VOLUME ["/data"]
 
 CMD ["python", "-m", "bot"]

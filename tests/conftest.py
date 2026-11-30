@@ -46,8 +46,8 @@ def short_voice(media_dir: Path) -> Path:
 
 
 @pytest.fixture(scope="session")
-def tts_mp3(media_dir: Path) -> bytes:
-    """A real mp3 that the fake ElevenLabs server returns as synthesized speech."""
-    out = media_dir / "tts.mp3"
-    _ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-t", "1.5", "-c:a", "libmp3lame", str(out))
-    return out.read_bytes()
+def tts_wav(media_dir: Path) -> Path:
+    """A 1.5 s mono 24 kHz WAV, like one chunk produced by the TTS engine."""
+    out = media_dir / "chunk.wav"
+    _ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000", "-t", "1.5", "-c:a", "pcm_s16le", str(out))
+    return out

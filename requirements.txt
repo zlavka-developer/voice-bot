@@ -1,2 +1,9 @@
+# PyTorch is installed separately (CPU build, see Dockerfile / README):
+#   pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
 aiogram>=3.20,<4
 python-dotenv>=1.0
+coqui-tts==0.28.0
+# XTTS-v2 generation breaks with transformers 5.x
+transformers>=4.57,<5
+# used by coqui-tts but not declared as its dependency
+six>=1.16

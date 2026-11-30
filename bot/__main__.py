@@ -6,6 +6,7 @@ import asyncio
 import logging
 import shutil
 import sys
+from typing import Any
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -13,20 +14,26 @@ from aiogram.enums import ParseMode
 from aiogram.types import BotCommand
 
 from .config import ConfigError, Settings
-from .elevenlabs import ElevenLabsClient
+from .engine import XttsEngine
 from .handlers import AccessMiddleware, BotState, create_router
-from .voices import VoiceRegistry
 
 log = logging.getLogger("bot")
 
 
-def build_dispatcher(settings: Settings, elevenlabs: ElevenLabsClient) -> Dispatcher:
-    dp = Dispatcher(
-        settings=settings,
-        elevenlabs=elevenlabs,
-        registry=VoiceRegistry(elevenlabs),
-        bot_state=BotState(),
+def build_engine(settings: Settings) -> XttsEngine:
+    return XttsEngine(
+        voices_dir=settings.voices_dir,
+        model_dir=settings.model_dir,
+        language=settings.language,
+        threads=settings.threads,
+        idle_unload_seconds=settings.idle_unload_minutes * 60,
+        speed=settings.speed,
+        temperature=settings.temperature,
     )
+
+
+def build_dispatcher(settings: Settings, engine: Any) -> Dispatcher:
+    dp = Dispatcher(settings=settings, engine=engine, bot_state=BotState())
     access = AccessMiddleware(settings)
     dp.message.outer_middleware(access)
     dp.callback_query.outer_middleware(access)
@@ -51,17 +58,16 @@ async def main() -> None:
             log.error("%s не найден. Установите ffmpeg (см. README).", tool)
             sys.exit(1)
 
-    if not settings.elevenlabs_api_key:
-        log.warning("ELEVENLABS_API_KEY не задан — бот работает, но клонировать и озвучивать не сможет.")
     if not settings.allowed_user_ids:
         log.warning(
-            "ALLOWED_USER_IDS не задан — ботом может пользоваться кто угодно за счёт ваших "
-            "кредитов ElevenLabs."
+            "ALLOWED_USER_IDS не задан — ботом может пользоваться кто угодно "
+            "(и нагружать ваш сервер)."
         )
 
-    elevenlabs = ElevenLabsClient(settings.elevenlabs_api_key, settings.elevenlabs_base_url)
+    engine = build_engine(settings)
+    engine.start()  # downloads the model on first run (~1.9 GB) in the background
     bot = Bot(settings.telegram_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = build_dispatcher(settings, elevenlabs)
+    dp = build_dispatcher(settings, engine)
 
     await bot.set_my_commands(
         [
@@ -71,11 +77,11 @@ async def main() -> None:
         ]
     )
     me = await bot.get_me()
-    log.info("Bot @%s started (model=%s, max %d chars)", me.username, settings.model_id, settings.max_text_chars)
+    log.info("Bot @%s started (XTTS-v2, data in %s, max %d chars)", me.username, settings.data_dir, settings.max_text_chars)
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
-        await elevenlabs.close()
+        await engine.close()
         await bot.session.close()
 
 

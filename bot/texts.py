@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-from html import escape
-
-from .elevenlabs import ElevenLabsError
-
 
 def start(max_chars: int, max_sample_seconds: int) -> str:
     return (
@@ -18,7 +14,9 @@ def start(max_chars: int, max_sample_seconds: int) -> str:
         "Голос запоминается: можно присылать сколько угодно текстов подряд. "
         "Новое видео заменит голос.\n\n"
         f"ℹ️ Файл — до 20 МБ (ограничение Telegram для ботов); "
-        f"используются первые {max_sample_seconds // 60} мин звука.\n\n"
+        f"используются первые {max_sample_seconds} сек звука.\n"
+        "Озвучка идёт на сервере бота без платных сервисов, поэтому длинный текст "
+        "готовится несколько минут — я покажу прогресс.\n\n"
         "Команды:\n"
         "/voice — есть ли сохранённый голос\n"
         "/delete — удалить мой голос\n"
@@ -38,7 +36,6 @@ def no_access(user_id: int | None) -> str:
 
 
 DOWNLOADING = "📥 Получил файл, извлекаю голос…"
-CLONING = "🧬 Клонирую голос… Обычно это занимает несколько секунд."
 CANCELLED = "❌ Отменено. Образец удалён."
 SAMPLE_EXPIRED = "⌛️ Образец устарел или бот перезапускался. Пришлите видео/аудио ещё раз."
 BUSY = "⏳ Подождите, я ещё обрабатываю предыдущий запрос."
@@ -46,14 +43,9 @@ NO_VOICE = (
     "🎤 Сначала пришлите видео, кружочек, голосовое или аудио с голосом, "
     "который нужно клонировать."
 )
-VOICE_GONE = (
-    "😕 Сохранённый голос не найден в ElevenLabs (возможно, его удалили). "
-    "Пришлите видео/аудио ещё раз."
-)
 UNSUPPORTED = "🤔 Я понимаю видео, кружочки, голосовые, аудиофайлы и текст."
 UNSUPPORTED_DOC = "🤔 Этот файл не похож на видео или аудио. Пришлите видео, аудио или голосовое."
 UNKNOWN_COMMAND = "Не знаю такой команды. /help — справка."
-NETWORK_ERROR = "🌐 Не удалось связаться с сервером озвучки. Попробуйте ещё раз через минуту."
 INTERNAL_ERROR = "💥 Что-то пошло не так. Попробуйте ещё раз."
 EMPTY_TEXT = "Пришлите непустой текст."
 CONSENT_YES = "✅ Это мой голос / есть согласие"
@@ -101,9 +93,9 @@ def voice_status(has_voice: bool) -> str:
     return NO_VOICE
 
 
-def deleted(count: int) -> str:
-    if count:
-        return "🗑 Ваш голос удалён из ElevenLabs."
+def deleted(existed: bool) -> str:
+    if existed:
+        return "🗑 Ваш голос удалён."
     return "У вас нет сохранённого голоса."
 
 
@@ -114,35 +106,31 @@ def text_too_long(length: int, max_chars: int) -> str:
     )
 
 
-def generating(length: int) -> str:
-    eta = "несколько секунд" if length < 500 else "до минуты" if length < 2500 else "1–2 минуты"
-    return f"🗣 Озвучиваю {length} символов… Это займёт {eta}."
+def _wait_note(loaded: bool, queue_length: int) -> str:
+    notes = []
+    if queue_length > 0:
+        notes.append(f"⏳ Сейчас в очереди: {queue_length}. Дождусь своей очереди.")
+    if not loaded:
+        notes.append("🧠 Загружаю нейросеть — первый запрос после перерыва дольше на ~1 минуту.")
+    return ("\n\n" + "\n".join(notes)) if notes else ""
 
 
-def elevenlabs_error(exc: ElevenLabsError) -> str:
-    code = (exc.code or "").lower()
-    msg = exc.message.lower()
-    if code == "missing_api_key":
-        return (
-            "🛠 Бот ещё не до конца настроен: владелец не добавил ключ ElevenLabs "
-            "(переменная ELEVENLABS_API_KEY). Попробуйте чуть позже."
-        )
-    if "quota" in code or "quota" in msg or "credits" in msg:
-        return "💳 На аккаунте ElevenLabs закончились символы (кредиты). Пополните баланс или дождитесь обновления лимита."
-    if "instant_voice_cloning" in code or "instant voice cloning" in msg or "can_not_use" in code:
-        return (
-            "🔒 Тариф ElevenLabs не позволяет клонировать голос. "
-            "Нужна платная подписка (Starter или выше)."
-        )
-    if "voice_limit" in code or "voice_add_edit_limit" in code or "maximum amount of custom voices" in msg:
-        return (
-            "📛 Достигнут лимит голосов на аккаунте ElevenLabs. "
-            "Удалите лишние голоса на elevenlabs.io (раздел Voices) или повысьте тариф."
-        )
-    if exc.http_status == 429 or "too_many" in code or "rate" in code:
-        return "🚦 Слишком много запросов к ElevenLabs. Попробуйте через минуту."
-    if "detected_unusual_activity" in code or "captcha" in code:
-        return "🚫 ElevenLabs заблокировал запрос как подозрительный. Проверьте аккаунт на elevenlabs.io."
-    if exc.http_status == 401 or code in {"invalid_api_key", "needs_authorization"}:
-        return "🔑 Неверный или отключённый API-ключ ElevenLabs. Владельцу бота нужно проверить ELEVENLABS_API_KEY."
-    return f"⚠️ Ошибка ElevenLabs: {escape(exc.message)}"
+def cloning(loaded: bool, queue_length: int) -> str:
+    return "🧬 Клонирую голос…" + _wait_note(loaded, queue_length)
+
+
+def _eta(length: int) -> str:
+    seconds = max(10, length // 8)  # ~8 characters per second on a typical CPU server
+    if seconds < 60:
+        return f"~{round(seconds, -1) or 10} сек"
+    return f"~{round(seconds / 60)} мин"
+
+
+def generating(length: int, loaded: bool, queue_length: int) -> str:
+    return f"🗣 Озвучиваю {length} символов… Примерно {_eta(length)}." + _wait_note(loaded, queue_length)
+
+
+def progress(length: int, done: int, total: int) -> str:
+    filled = round(10 * done / total)
+    bar = "▓" * filled + "░" * (10 - filled)
+    return f"🗣 Озвучиваю {length} символов…\n{bar} {done}/{total} фрагментов"
