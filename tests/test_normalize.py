@@ -4,6 +4,7 @@ import re
 
 import pytest
 
+from bot import english
 from bot.normalize import normalize, number_to_words, spell_letters, transliterate
 
 
@@ -29,22 +30,62 @@ def test_long_digit_strings_are_read_digit_by_digit() -> None:
 def test_letters_and_transliteration() -> None:
     assert spell_letters("USB") == "ю эс би"
     assert spell_letters("M") == "эм"
-    assert transliterate("Edexcel") == "эдексел"
-    assert transliterate("phone") == "фон"
+    assert transliterate("Zelibor") == "зелибор"
     assert transliterate("check") == "чек"
     assert transliterate("yandex") == "яндекс"
 
 
 @pytest.mark.parametrize(
+    ("word", "said"),
+    [
+        ("iPhone", "айф+он"),                       # settled Russian pronunciations come first
+        ("Telegram", "телегр+ам"),
+        ("YouTube", "ют+уб"),
+        ("make", "мейк"),                           # then the English pronouncing dictionary
+        ("phone", "фон"),
+        ("people", "п+ипл"),
+        ("computer", "комп+ютер"),
+        ("station", "ст+ейшн"),
+        ("message", "м+эсидж"),
+        ("girl", "гёрл"),
+        ("about", "аб+аут"),
+        ("show", "шоу"),
+        ("think", "синк"),
+        ("york", "йорк"),
+        ("qwertov", None),                          # not an English word
+    ],
+)
+def test_english_words_are_written_by_sound(word: str, said: str | None) -> None:
+    assert english.say(word) == said
+
+
+def test_every_known_word_has_one_stress_at_most() -> None:
+    for word, said in english.KNOWN.items():
+        assert re.fullmatch(r"[а-яё+ -]+", said), word
+        for part in said.replace("-", " ").split():
+            vowels = sum(ch in "аеёиоуыэюя" for ch in part)
+            assert part.count("+") <= 1 and not part.endswith("+"), (word, part)
+            if "+" in part:
+                assert vowels >= 2 and part[part.index("+") + 1] in "аеёиоуыэюя", (word, part)
+
+
+@pytest.mark.parametrize(
     ("raw", "spoken"),
     [
-        ("Седьмая глава Edexcel M1.", "Седьмая глава эдексел эм один."),
+        ("Седьмая глава Edexcel M1.", "Седьмая глава +эдэксэл эм один."),
         ("Скидка 15% на USB-кабель", "Скидка пятнадцать процентов на ю эс би-кабель"),
         ("Дом № 7", "Дом номер семь"),
         ("2 + 2 = 4", "два плюс два равно четыре"),
         ("Цена $100", "Цена сто долларов"),
-        ("Tom & Jerry", "том и джери"),
-        ("iPhone 15", "ифон пятнадцать"),
+        ("Tom & Jerry", "том и дж+ери"),
+        ("Я купила новый iPhone и открыла Telegram.", "Я купила новый айф+он и открыла телегр+ам."),
+        ("iPhone 15 Pro Max", "айф+он пятнадцать про макс"),
+        ("Wi-Fi и Coca-Cola", "вай-фай и кока-к+ола"),
+        ("Это McDonald's, а не KFC.", "Это макд+ональдс, а не кей эф си."),
+        ("PowerPoint, iWatch, HDMI", "пауэрп+оинт, айвач, эйч ди эм ай"),
+        ("IT и AI, но it's OK", "ай ти и эй ай, но итс ок+ей"),
+        ("Black Friday: New collection", "блэк фр+айдей: нью кол+экшн"),
+        ("MP3, 4K, 5G", "эм пи три, четыре кей, пять джи"),
         ("HTML и CSS", "эйч ти эм эл и си эс эс"),
         ("В 9 классе 30 учеников.", "В девять классе тридцать учеников."),
     ],

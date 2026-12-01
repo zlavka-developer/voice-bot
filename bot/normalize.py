@@ -4,10 +4,10 @@ The model is Russian-only and was trained on spelled-out text, so before speakin
 
 * numbers become words ("15" -> "пятнадцать", "3,5" -> "три целых пять десятых");
 * a few symbols become words ("%" -> "процентов", "№" -> "номер", "&" -> "и");
-* Latin letters are written the way they sound in Russian: abbreviations by letter names
-  ("M1" -> "эм один", "USB" -> "ю эс би"), other words by a rough transliteration
-  ("Edexcel" -> "эдексел"). It is an approximation — for an exact reading the author can
-  simply write the word in Russian letters.
+* Latin letters are written the way they sound: abbreviations by letter names ("M1" ->
+  "эм один", "USB" -> "ю эс би"), English words by their real pronunciation with the stress
+  marked ("iPhone" -> "айф+он", "make" -> "мейк"; see ``english.py``), anything else by a
+  rough letter-by-letter transliteration ("Zelibor" -> "зелибор").
 
 Pure Python (only ``num2words``), so it is easy to unit-test. Stress hints written by the
 author ("з+амок") pass through untouched.
@@ -16,6 +16,8 @@ author ("з+амок") pass through untouched.
 from __future__ import annotations
 
 import re
+
+from . import english
 
 LETTER_NAMES = {
     "a": "эй", "b": "би", "c": "си", "d": "ди", "e": "и", "f": "эф", "g": "джи", "h": "эйч", "i": "ай",
@@ -46,8 +48,10 @@ _SYMBOLS = [
     (re.compile(r"(\d)\s*₽"), r"\1 рублей"),
 ]
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
-_LATIN_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9]*|\d+[A-Za-z][A-Za-z0-9]*")
-_RUNS = re.compile(r"[A-Za-z]+|\d+")
+_LATIN_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[-'’][A-Za-z0-9]+)*|\d+[A-Za-z][A-Za-z0-9]*")
+_RUNS = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)*|\d+")
+_ABBREVIATIONS = {"it"}                                    # "IT" is "ай ти", "it" is "ит"
+_CAMEL = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
 
 
 def number_to_words(number: str) -> str:
@@ -96,16 +100,39 @@ def transliterate(word: str) -> str:
     return re.sub(r"(.)\1+", r"\1", text)                      # "кссел" -> "ксел"
 
 
+def _read_word(run: str) -> str:
+    """One run of Latin letters (possibly with an apostrophe inside) -> Russian letters."""
+    low = run.lower()
+    bare = low.replace("'", "")
+    letters = run.replace("'", "")
+    if run == "a":
+        return "э"                                             # the article, not the letter
+    known = english.KNOWN.get(low) or english.KNOWN.get(bare)
+    if known and not (letters.isupper() and bare in _ABBREVIATIONS):
+        return known
+    no_vowels = not re.search(r"[aeiouy]", bare)
+    if len(letters) == 1 or no_vowels or (letters.isupper() and len(letters) <= 3):
+        return spell_letters(letters)                          # "M", "USB", "TV", "html"
+    said = english.say(low) or english.say(bare)
+    if said:
+        return said
+    if letters.isupper() and len(letters) <= 5:
+        return spell_letters(letters)                          # "HDMI"
+    parts = _CAMEL.findall(letters)
+    if len(parts) > 1:                                         # "PowerPoint", "iWatch"
+        out = ""
+        for part in parts:
+            glue = "" if not out or (len(out) <= 2 and out in LETTER_NAMES.values()) else " "
+            out += glue + (LETTER_NAMES[part] if len(part) == 1 and part.islower() else _read_word(part))
+        return out
+    return transliterate(letters)
+
+
 def _latin_token(match: re.Match[str]) -> str:
-    token = match.group(0)
-    parts: list[str] = []
-    for run in _RUNS.findall(token):
-        if run.isdigit():
-            parts.append(number_to_words(run))
-        elif len(run) == 1 or (run.isupper() and len(run) <= 5) or not re.search(r"[aeiouyAEIOUY]", run):
-            parts.append(spell_letters(run))                   # "M", "USB", "TV", "html"
-        else:
-            parts.append(transliterate(run))
+    token = match.group(0).replace("’", "'")
+    if "-" in token and token.lower() in english.KNOWN:        # "Wi-Fi", "Coca-Cola"
+        return english.KNOWN[token.lower()]
+    parts = [number_to_words(run) if run.isdigit() else _read_word(run) for run in _RUNS.findall(token)]
     return " ".join(p for p in parts if p)
 
 

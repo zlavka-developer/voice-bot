@@ -66,7 +66,12 @@ async def test_clone_and_speak_with_real_model(tmp_path: Path) -> None:
         await h.send_voice(Path(SPEECH))
         await h.press("consent:yes")
         assert "Голос клонирован" in h.tg.last_text(), h.tg.texts()
-        assert (settings.voices_dir / f"{USER_ID}.f5.pt").is_file()
+        voice_file = settings.voices_dir / f"{USER_ID}.f5.pt"
+        assert voice_file.is_file()
+        import torch
+
+        probes = torch.load(voice_file, weights_only=True)["pitch_samples"]
+        assert len(probes) == 3 and all(60 < hz < 450 for hz in probes), probes   # the voice's usual pitch
 
         await h.send_text(TEXT)
         [sent] = h.tg.of(SendDocument)

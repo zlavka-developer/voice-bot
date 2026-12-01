@@ -248,3 +248,24 @@ def test_precise_boundaries_keep_the_cut_between_the_words() -> None:
     inside = silent[(silent > 0.15 * SR) & (silent < len(out) - 0.15 * SR)]
     boundary = timed[0].end
     assert abs(inside[0] / SR - boundary) <= 0.04                  # within the allowed slack of the boundary
+
+
+def test_dead_silent_edges_get_the_background_of_the_clip() -> None:
+    from bot.pauses import fill_edges
+
+    rng = np.random.default_rng(3)
+    background = rng.normal(0, 0.004, SR).astype(np.float32)          # the room of the recording
+    t = np.arange(SR) / SR
+    voice = (0.3 * np.sin(2 * np.pi * 180 * t)).astype(np.float32) + background
+    # speech, a pause with the room in it, speech again — between 0.1 s of dead silence at the edges
+    clip = np.concatenate([np.zeros(2400, np.float32), voice, background[:12000], voice, np.zeros(2400, np.float32)])
+    filled = fill_edges(clip, SR)
+    assert len(filled) == len(clip)
+    room = float(np.sqrt(np.mean(background**2)))
+    for edge in (filled[600:1800], filled[-1800:-600]):
+        assert 0.4 * room < float(np.sqrt(np.mean(edge**2))) < 2.5 * room
+    assert np.array_equal(filled[2400:-2400], clip[2400:-2400])       # the speech is untouched
+
+    quiet_room = np.concatenate([background[:2400], voice, background[:2400]])
+    assert np.array_equal(fill_edges(quiet_room, SR), quiet_room)     # edges that already have the room stay
+    assert np.array_equal(fill_edges(np.zeros(0, np.float32), SR), np.zeros(0, np.float32))

@@ -31,6 +31,15 @@ MODEL_CONFIG = dict(dim=1024, depth=22, heads=16, ff_mult=2, text_dim=512, conv_
 CHECKPOINT_NAME = "espeech_tts_rlv2.pt"
 WEIGHTS_NAME = "model_ema.safetensors"
 MAX_ATTEMPTS = 3             # generations of one unit before the best attempt is accepted
+PITCH_TOLERANCE = 3.0        # semitones a sentence may differ from the usual pitch of the voice
+PITCH_HEADROOM = 2.0         # more room upwards for exclamations and questions
+PITCH_HISTORY = 12           # recent sentences that define the usual pitch
+# Neutral sentences said once with a new voice to learn its usual pitch as the model renders it.
+PITCH_PROBES = (
+    "Сегодня утром мы вышли из дома пораньше.",
+    "Потом долго шли по тихой улице вдоль реки.",
+    "К вечеру все спокойно вернулись обратно.",
+)
 INNER_SENTENCE_BONUS = 0.4   # seconds of extra time per sentence end inside a unit
 VOCODER_CONTEXT_FRAMES = 24  # reference frames (~0.25 s) decoded before the new speech, then cut off
 WHISPER_LANGUAGES = {"ru", "en", "uk", "be", "kk", "de", "fr", "es", "it"}
@@ -46,6 +55,7 @@ _threads: int = 0
 _steps: int = 8
 _autocast: Any = None        # torch.bfloat16 when the CPU computes it natively, else None
 _voice_cache: dict[tuple[str, float], dict] = {}
+_pitch_history: dict[tuple[str, float], list[float]] = {}   # pitch of the sentences spoken with a voice
 INNER_SENTENCE_END = re.compile(r"[.!?…]+(?=\s)")
 
 
@@ -299,6 +309,7 @@ def make_voice(sample_wav: str, out_path: str) -> dict:
         "ref_seconds": len(clip) / sr,
         "language": language,
     }
+    voice["pitch_samples"] = _probe_pitch(voice)
     tmp = out_path + ".tmp"
     torch.save(voice, tmp)
     os.replace(tmp, out_path)
@@ -319,12 +330,48 @@ def make_voice(sample_wav: str, out_path: str) -> dict:
 def _load_voice(path: str) -> dict:
     import torch
 
+    from .prosody import median_pitch
+
     key = (path, os.path.getmtime(path))
     if key not in _voice_cache:
         if len(_voice_cache) > 32:
             _voice_cache.clear()
-        _voice_cache[key] = torch.load(path, map_location="cpu", weights_only=True)
+            _pitch_history.clear()
+        voice = torch.load(path, map_location="cpu", weights_only=True)
+        measured = median_pitch(voice["audio"].numpy(), SAMPLE_RATE)
+        voice["_key"] = key
+        voice["_ref_pitch"] = measured[0] if measured else None
+        _voice_cache[key] = voice
     return _voice_cache[key]
+
+
+def _probe_pitch(voice: dict) -> list[float]:
+    """Pitch (Hz) of a few neutral sentences said with a new voice. The reference clip alone is
+    a poor guide: it is short, often lively, and the model may settle a little lower or higher."""
+    from .prosody import median_pitch
+
+    samples: list[float] = []
+    if _model is None:
+        return samples
+    for number, text in enumerate(PITCH_PROBES):
+        try:
+            measured = median_pitch(_synthesize(voice, spoken_form(text), 1.0, seed=7000 + number), SAMPLE_RATE)
+        except Exception:  # noqa: BLE001 — the voice works without the probes
+            log.exception("Pitch probe failed")
+            break
+        if measured and measured[1] >= 0.4:
+            samples.append(round(measured[0], 1))
+    return samples
+
+
+def _usual_pitch(voice: dict) -> tuple[float | None, float]:
+    """(usual pitch of the voice in Hz, how many semitones a sentence may differ from it)."""
+    import numpy as np
+
+    known = list(voice.get("pitch_samples") or []) + _pitch_history.get(voice.get("_key"), [])[-PITCH_HISTORY:]
+    if len(known) >= 3:
+        return float(np.median(known)), PITCH_TOLERANCE
+    return voice.get("_ref_pitch"), PITCH_TOLERANCE + 1.5       # only the reference clip to go by
 
 
 def planned_frames(ref_frames: int, ref_text: str, gen_text: str, speed: float) -> int:
@@ -385,18 +432,21 @@ def synthesize_batch(
 ) -> list[dict]:
     """Speak text units with the given voice, one WAV per unit.
 
-    Every unit is checked twice: the alignment model says whether each word is clearly there,
-    and Whisper whether anything was repeated, added or cut off. A unit that fails is generated
-    again (up to MAX_ATTEMPTS, the best attempt wins). Then punctuation is enforced: pauses after commas etc. inside the
-    unit are lengthened where the model rushed, and the unit ends with the pause its final
-    punctuation asks for (``pause_kinds``; durations in ``pauses``, see ``PauseSettings``).
+    Every unit is checked three ways: the alignment model says whether each word is clearly
+    there, Whisper whether anything was repeated, added or cut off, and the pitch whether the
+    sentence is in the voice's usual register rather than several semitones off. A unit that
+    fails is generated again (up to MAX_ATTEMPTS, the best attempt wins). Then punctuation is
+    enforced: pauses after commas etc. inside the unit are lengthened where the model rushed,
+    and the unit ends with the pause its final punctuation asks for (``pause_kinds``;
+    durations in ``pauses``, see ``PauseSettings``).
     """
     import numpy as np
     import soundfile as sf
 
     from .align import acoustic_check
     from .normalize import normalize
-    from .pauses import PauseSettings, TimedWord, enforce_pauses, listening_check, room_tone, trim_silence
+    from .pauses import PauseSettings, TimedWord, enforce_pauses, fill_edges, listening_check, room_tone, trim_silence
+    from .prosody import median_pitch, semitones
     from .stress import strip_marks
 
     voice = _load_voice(voice_path)
@@ -409,9 +459,12 @@ def synthesize_batch(
         marked = spoken_form(text)                 # what the model reads: stress marks, no digits or Latin
         plain = strip_marks(marked)                # the same words without the marks
         best: dict | None = None
+        usual, tolerance = _usual_pitch(voice)
+        too_high = tolerance + (PITCH_HEADROOM if plain.rstrip().endswith(("!", "?")) else 0.0)
+        word_failures = 0
         for attempt in range(MAX_ATTEMPTS):
-            # A retry gets another random start and a little more time per word.
-            wav = _synthesize(voice, marked, speed * (1.0 - 0.07 * attempt), seed=1000 * attempt + index)
+            # A retry gets another random start; after a failed word check also more time per word.
+            wav = _synthesize(voice, marked, speed * (1.0 - 0.07 * word_failures), seed=1000 * attempt + index)
             audible = len(wav) > SAMPLE_RATE // 2
             aligned = _align(wav, plain) if audible else None
             acoustic = acoustic_check(aligned)                       # is every word clearly there?
@@ -419,37 +472,53 @@ def synthesize_batch(
                 "ratio": 0.0, "first": False, "last": False, "extra": 0, "ok": False}   # nothing repeated or added?
             # The acoustic model is the judge of missing words, so the recogniser's own word
             # count only has to be roughly right; it decides about edges and repetitions.
-            ok = (acoustic["ok"] and heard["first"] and heard["last"] and heard["extra"] <= 1
-                  and heard["ratio"] >= 0.6)
-            rank = (2.0 * ok + heard["ratio"] + 0.15 * heard["first"] + 0.15 * heard["last"]
-                    - 0.1 * heard["extra"] + 0.05 * max(acoustic["worst"], -10.0))
+            words_ok = (acoustic["ok"] and heard["first"] and heard["last"] and heard["extra"] <= 1
+                        and heard["ratio"] >= 0.6)
+            # Is the sentence in the usual register of the voice, or did it come out an interval off?
+            measured = median_pitch(wav, SAMPLE_RATE) if audible else None
+            pitch = measured[0] if measured and measured[1] >= 0.4 else None
+            offset = semitones(pitch, usual) if pitch and usual else 0.0
+            off_by = max(0.0, offset - too_high, -tolerance - offset)
+            ok = words_ok and off_by == 0.0
+            # The words decide first (2 points); among equals the pitch closest to the usual one.
+            rank = (2.0 * words_ok + heard["ratio"] + 0.15 * heard["first"] + 0.15 * heard["last"]
+                    - 0.1 * heard["extra"] + 0.05 * max(acoustic["worst"], -10.0) - 0.25 * min(off_by, 6.0))
             if best is None or rank > best["rank"]:
                 best = {"wav": wav, "aligned": aligned, "heard": heard, "acoustic": acoustic, "ok": ok,
-                        "rank": rank, "attempts": attempt + 1}
+                        "rank": rank, "pitch": pitch, "offset": offset}
             if ok:
                 break
-            log.warning("Unit failed the check (heard %s, acoustic %s) — generating again", heard, acoustic)
+            if not words_ok:
+                word_failures += 1
+                log.warning("Unit failed the check (heard %s, acoustic %s) — generating again", heard, acoustic)
+            else:
+                log.info("Unit is %+.1f semitones from the usual pitch — generating again", offset)
         assert best is not None
+        best["attempts"] = attempt + 1
+        if best["pitch"]:
+            _pitch_history.setdefault(voice["_key"], []).append(best["pitch"])
         wav, stats = best["wav"], {}
         if settings is not None:
             if best["aligned"]:
                 words = [TimedWord(start, end, word) for word, start, end, _ in best["aligned"]]
                 wav, stats = enforce_pauses(wav, SAMPLE_RATE, plain, words, settings, boundary_slack=0.02)
                 added += stats.get("added_s", 0.0)
-            wav = trim_silence(wav, SAMPLE_RATE)
+            wav = fill_edges(trim_silence(wav, SAMPLE_RATE), SAMPLE_RATE)
             tail = settings.for_kind(kind)
             if tail > 0:
                 wav = np.concatenate([wav, room_tone(wav, SAMPLE_RATE, int(tail * SAMPLE_RATE))])
         sf.write(out, wav, SAMPLE_RATE, subtype="PCM_16")
         results.append({"seconds": len(wav) / SAMPLE_RATE, "attempts": best["attempts"],
-                        "words": best["heard"]["ratio"], "ok": best["ok"], "pauses": stats})
+                        "words": best["heard"]["ratio"], "ok": best["ok"], "pauses": stats,
+                        "pitch": round(best["offset"], 1)})
     audio = sum(r["seconds"] for r in results)
     took = time.time() - started
     log.info(
         "%d unit(s): %.1f s audio in %.1f s (x%.2f realtime), %d MB RAM, words heard=%s, attempts=%s, "
-        "pauses extended=%d (+%.1f s)",
+        "pitch=%s, pauses extended=%d (+%.1f s)",
         len(texts), audio, took, took / max(audio, 0.1), _rss_mb(), [r["words"] for r in results],
-        [r["attempts"] for r in results], sum(r["pauses"].get("extended", 0) for r in results), added,
+        [r["attempts"] for r in results], [r["pitch"] for r in results],
+        sum(r["pauses"].get("extended", 0) for r in results), added,
     )
     return results
 

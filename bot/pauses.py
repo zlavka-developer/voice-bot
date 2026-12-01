@@ -261,6 +261,30 @@ def trim_silence(wav: np.ndarray, sr: int, keep: float = 0.08) -> np.ndarray:
     return wav[start:end]
 
 
+def fill_edges(wav: np.ndarray, sr: int) -> np.ndarray:
+    """Put the clip's background sound under the dead-silent margins at its edges.
+
+    The model starts and ends a sentence with a few hundredths of a second of digital silence.
+    Between two sentences that sit in room tone this is a tiny hole in the background."""
+    hop = 0.01
+    env = rms_envelope(wav, sr, hop)
+    if len(env) == 0:
+        return wav
+    loud = np.nonzero(env >= 0.35 * quiet_threshold(env))[0]
+    if len(loud) == 0:
+        return wav
+    out = wav.copy()
+    head, tail = int(loud[0] * hop * sr), int((loud[-1] * hop + 0.02) * sr)
+    for lo, hi in ((0, head), (tail, len(wav))):
+        if hi - lo < int(0.02 * sr):
+            continue
+        tone = room_tone(wav, sr, hi - lo, seed=lo)
+        level = float(np.sqrt(np.mean(np.square(tone, dtype=np.float64))))
+        if float(np.sqrt(np.mean(np.square(wav[lo:hi], dtype=np.float64)))) < 0.5 * level:
+            out[lo:hi] += tone
+    return out
+
+
 def align(tokens: list[Token], words: list[TimedWord]) -> dict[int, int]:
     """Map token index -> transcript word index for the words both sides agree on."""
     hyp = [_norm(w.text) for w in words]
