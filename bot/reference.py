@@ -8,6 +8,7 @@ a comfortable length for the cloning model.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 SENTENCE_END = ".!?…"
 PHRASE_END = SENTENCE_END + ",;:"
@@ -25,10 +26,22 @@ def window_text(words: list[Word], i: int, j: int) -> str:
     return " ".join("".join(w.text for w in words[i : j + 1]).split())
 
 
-def _score(words: list[Word], i: int, j: int, target: float) -> float:
+# Score lost per dB of background (music left in the recording) above this level: a voice is
+# cloned with everything that is under it, and what the separator leaves of the music sounds
+# like ripples in every cloned sentence.
+BACKGROUND_FREE_DB = -35.0
+BACKGROUND_PENALTY_PER_DB = 0.02
+
+
+def _score(
+    words: list[Word], i: int, j: int, target: float,
+    background: Callable[[float, float], float] | None = None,
+) -> float:
     span = words[i : j + 1]
     dur = span[-1].end - span[0].start
     score = sum(w.prob for w in span) / len(span)
+    if background is not None:
+        score -= BACKGROUND_PENALTY_PER_DB * max(0.0, background(span[0].start, span[-1].end) - BACKGROUND_FREE_DB)
     score -= 0.03 * abs(dur - target)
     gaps = [b.start - a.end for a, b in zip(span, span[1:])]
     if gaps and max(gaps) > 1.5:          # long silence or music in the middle
@@ -50,13 +63,17 @@ def pick_reference_window(
     min_len: float = 6.0,
     target: float = 11.0,
     max_len: float = 15.0,
+    background: Callable[[float, float], float] | None = None,
 ) -> tuple[int, int] | None:
-    """Return (first, last) word indices of the best reference window, or None if no speech."""
+    """Return (first, last) word indices of the best reference window, or None if no speech.
+
+    ``background(start, end)`` gives the level of music or noise in that stretch (dB relative
+    to the voice); with it, quieter stretches win."""
     words = [w for w in words if w.text.strip()]
     if not words:
         return None
     last = len(words) - 1
-    if words[last].end - words[0].start <= max_len:
+    if words[last].end - words[0].start <= max_len and background is None:
         return 0, last
 
     def is_start(i: int) -> bool:
@@ -81,7 +98,7 @@ def pick_reference_window(
                     break
                 if dur < min_len or (strict and not is_end(j)):
                     continue
-                s = _score(words, i, j, target)
+                s = _score(words, i, j, target, background)
                 if best is None or s > best[0]:
                     best = (s, i, j)
         if best is not None:

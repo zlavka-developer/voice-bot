@@ -428,8 +428,8 @@ async def on_consent_yes(
         else:
             log.info(
                 "Cloned voice for user %s (%.0f s sample, reference: %s s from %s s, background %s dB%s)",
-                user.id, pending.duration, info.get("ref_seconds"), info.get("ref_from"),
-                info.get("background_db"), ", removed" if info.get("cleaned") else "",
+                user.id, pending.duration, info.get("ref_seconds"), info.get("ref_from"), info.get("background_db"),
+                f", removed; {info.get('ref_background_db')} dB where the sample was taken" if info.get("cleaned") else "",
             )
             reply = texts.cloned(settings.max_text_chars, cleaned=bool(info.get("cleaned")))
         await _safe_edit(status, reply)

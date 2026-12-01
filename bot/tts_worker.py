@@ -266,28 +266,52 @@ def _align(wav_24k: Any, spoken_text: str) -> list | None:
 # --------------------------------------------------------------------------- cloning
 
 
-def _without_background(wav: Any, sr: int) -> tuple[Any, float | None, bool]:
+def _background_profile(original: Any, voice: Any, sr: int) -> Any:
+    """``level(start, end)``: how loud the removed music was in that stretch, dB relative to the
+    voice there."""
+    import numpy as np
+
+    hop = sr // 100
+    n = min(len(original), len(voice)) // hop
+    rest = (np.asarray(original[: n * hop]) - np.asarray(voice[: n * hop])).reshape(n, hop)
+    speech = np.asarray(voice[: n * hop]).reshape(n, hop)
+    rest_power = np.concatenate([[0.0], np.cumsum(np.mean(rest.astype(np.float64) ** 2, axis=1))])
+    voice_power = np.concatenate([[0.0], np.cumsum(np.mean(speech.astype(np.float64) ** 2, axis=1))])
+
+    def level(start: float, end: float) -> float:
+        a, b = max(0, int(start * 100)), min(n, max(int(end * 100), int(start * 100) + 1))
+        if b <= a:
+            return -120.0
+        return 10.0 * float(np.log10(max(rest_power[b] - rest_power[a], 1e-12) / max(voice_power[b] - voice_power[a], 1e-12)))
+
+    return level
+
+
+def _without_background(wav: Any, sr: int) -> tuple[Any, float | None, bool, Any]:
     """(the recording, or only the voice from it when there is music or noise behind;
-    level of that background in dB relative to the voice; whether it was removed)."""
+    level of that background in dB relative to the voice; whether it was removed;
+    ``level(start, end)`` of the removed background over time, or None)."""
     import gc
 
     from . import separate
 
     if not _separator_dir or not (Path(_separator_dir) / separate.WEIGHTS_NAME).is_file():
-        return wav, None, False
+        return wav, None, False, None
     try:
         model = separate.load(_separator_dir)
         voice, background_db = separate.isolate_voice(model, wav, sr)
     except Exception:  # noqa: BLE001 — cloning works without this step
         log.exception("Could not separate the voice from the background")
-        return wav, None, False
+        return wav, None, False, None
     finally:
         model = None
         gc.collect()                                           # the separator is needed once per voice
     cleaned = background_db > separate.BACKGROUND_WORTH_REMOVING_DB
     log.info("Background is %+.1f dB relative to the voice: %s", background_db,
              "removed" if cleaned else "recording left as it is")
-    return (voice if cleaned else wav), round(background_db, 1), cleaned
+    if not cleaned:
+        return wav, round(background_db, 1), False, None
+    return voice, round(background_db, 1), True, _background_profile(wav, voice, sr)
 
 
 def make_voice(sample_wav: str, out_path: str) -> dict:
@@ -304,11 +328,13 @@ def make_voice(sample_wav: str, out_path: str) -> dict:
     if sr != SAMPLE_RATE:
         raise ValueError(f"expected {SAMPLE_RATE} Hz sample, got {sr}")
 
-    wav, background_db, cleaned = _without_background(wav, sr)
+    wav, background_db, cleaned, background = _without_background(wav, sr)
     words, language = _transcribe(wav)
     # The reference is processed together with every generated unit, so a compact clip keeps
     # generation fast; 6-10 s is plenty for this model.
-    picked = pick_reference_window(words, min_len=5.0, target=8.0, max_len=10.5)
+    # With music removed, the clip is taken where the music was quietest: what the separator
+    # leaves of it is copied into every cloned sentence.
+    picked = pick_reference_window(words, min_len=5.0, target=8.0, max_len=10.5, background=background)
     if picked is None:
         raise VoiceError(
             "Не удалось расслышать речь в записи. Пришлите запись, где человек чётко говорит "
@@ -348,6 +374,7 @@ def make_voice(sample_wav: str, out_path: str) -> dict:
         "ref_text": text,
         "cleaned": cleaned,
         "background_db": background_db,
+        "ref_background_db": round(background(t0, t1), 1) if background else None,
         "seconds_taken": round(time.time() - started, 1),
     }
     log.info("Voice made: %s", {k: v for k, v in info.items() if k != "ref_text"})

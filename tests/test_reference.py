@@ -103,3 +103,18 @@ def test_time_estimate_learns_from_measurements(tmp_path) -> None:
     before = engine.estimate_seconds(long)
     engine._sec_per_char = engine._sec_per_char / 2        # as if this server turned out twice as fast
     assert engine.estimate_seconds(long) < before
+
+
+def test_quietest_music_wins() -> None:
+    from bot.reference import Word, pick_reference_window
+
+    # 30 s of fluent speech, one 0.5 s word after another, sentences of 8 words
+    words = [Word(0.5 * k, 0.5 * k + 0.45, " слово." if k % 8 == 7 else " слово", 0.95) for k in range(60)]
+    loud_then_quiet = lambda start, end: -8.0 if start < 15.0 else -30.0     # noqa: E731
+    i, j = pick_reference_window(words, min_len=5.0, target=8.0, max_len=10.5, background=loud_then_quiet)
+    assert words[i].start >= 15.0
+    quiet_then_loud = lambda start, end: -30.0 if end <= 15.0 else -8.0     # noqa: E731
+    i, j = pick_reference_window(words, min_len=5.0, target=8.0, max_len=10.5, background=quiet_then_loud)
+    assert words[j].end <= 15.0
+    short = words[:16]                                                       # 8 s: shorter than max_len
+    assert pick_reference_window(short, min_len=5.0, target=8.0, max_len=10.5, background=loud_then_quiet) is not None
