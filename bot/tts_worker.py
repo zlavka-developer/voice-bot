@@ -1,0 +1,478 @@
+"""Code that runs inside the separate TTS worker process.
+
+Voice cloning with ESpeech-TTS (an F5-TTS model trained on Russian with marked stress,
+Apache-2.0) on CPU, plus:
+
+* Whisper — finds and transcribes the cleanest part of the user's recording (the model
+  clones from a short reference clip *and* its exact text) and checks every generated unit;
+* RUAccent — marks the stress of every word, which the voice model then follows.
+
+The heavy models live only in this process, so the Telegram bot stays responsive and the
+memory is freed by stopping the worker when nobody has used the bot for a while.
+Nothing heavy is imported at module level: the main process imports this module only to
+reference the functions.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("tts-worker")
+
+SAMPLE_RATE = 24000
+HOP_LENGTH = 256
+TARGET_RMS = 0.1
+MODEL_CONFIG = dict(dim=1024, depth=22, heads=16, ff_mult=2, text_dim=512, conv_layers=4)
+CHECKPOINT_NAME = "espeech_tts_rlv2.pt"
+WEIGHTS_NAME = "model_ema.safetensors"
+MAX_ATTEMPTS = 3             # generations of one unit before the best attempt is accepted
+INNER_SENTENCE_BONUS = 0.4   # seconds of extra time per sentence end inside a unit
+VOCODER_CONTEXT_FRAMES = 24  # reference frames (~0.25 s) decoded before the new speech, then cut off
+WHISPER_LANGUAGES = {"ru", "en", "uk", "be", "kk", "de", "fr", "es", "it"}
+
+_model: Any = None
+_vocoder: Any = None
+_whisper: Any = None
+_whisper_dir: str = ""
+_aligner: Any = None
+_aligner_dir: str = ""
+_accentuator: Any = None
+_threads: int = 0
+_steps: int = 8
+_autocast: Any = None        # torch.bfloat16 when the CPU computes it natively, else None
+_voice_cache: dict[tuple[str, float], dict] = {}
+INNER_SENTENCE_END = re.compile(r"[.!?…]+(?=\s)")
+
+
+class VoiceError(Exception):
+    """Problem with the user's recording; the message is shown to the user."""
+
+
+def _rss_mb() -> int:
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return -1
+
+
+def cpu_has_bf16() -> bool:
+    """True when the CPU has native bfloat16 math (Intel AMX / AVX512-BF16): about 2.5x faster."""
+    try:
+        with open("/proc/cpuinfo") as fh:
+            flags = next((line for line in fh if line.startswith("flags")), "")
+    except OSError:
+        return False
+    return "amx_bf16" in flags or "avx512_bf16" in flags
+
+
+def _import_f5() -> tuple[Any, Any, Any, Any]:
+    """Import the inference classes of f5_tts without its training stack.
+
+    ``f5_tts.model.__init__`` imports the trainer, which needs wandb, datasets and more.
+    Registering the package by hand skips that file; the modules used here only need torch."""
+    import importlib.util
+    import sys
+    import types
+
+    if "f5_tts.model" not in sys.modules:
+        root = Path(importlib.util.find_spec("f5_tts").submodule_search_locations[0])
+        package = types.ModuleType("f5_tts.model")
+        package.__path__ = [str(root / "model")]
+        sys.modules["f5_tts.model"] = package
+    from f5_tts.model.backbones.dit import DiT
+    from f5_tts.model.cfm import CFM
+    from f5_tts.model.utils import convert_char_to_pinyin, get_tokenizer
+
+    return CFM, DiT, get_tokenizer, convert_char_to_pinyin
+
+
+def _weights_file(model_dir: Path) -> Path:
+    """The inference weights. Normally prepared when the models are downloaded (see
+    ``engine``); a raw checkpoint placed in the folder by hand is converted here on first use."""
+    from .convert import convert
+
+    weights = model_dir / WEIGHTS_NAME
+    checkpoint = model_dir / CHECKPOINT_NAME
+    if not weights.is_file() and checkpoint.is_file():
+        log.info("Preparing model weights from %s (once)…", checkpoint.name)
+        convert(checkpoint, weights)
+        checkpoint.unlink()
+    return weights
+
+
+def init(
+    model_dir: str, vocos_dir: str, whisper_dir: str, aligner_dir: str, stress_dir: str,
+    threads: int, steps: int, precision: str,
+) -> None:
+    """Process-pool initializer: load the models once per worker process."""
+    global _model, _vocoder, _whisper_dir, _aligner_dir, _accentuator, _threads, _steps, _autocast
+    import sys
+    import warnings
+
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stdout
+    )
+    warnings.filterwarnings("ignore")
+    logging.getLogger("faster_whisper").setLevel(logging.ERROR)
+    import torch
+    from safetensors.torch import load_file
+    from vocos import Vocos
+
+    from .stress import Accentuator
+
+    if threads > 0:
+        torch.set_num_threads(threads)
+    _threads = torch.get_num_threads()
+    _steps = steps
+    _whisper_dir = whisper_dir
+    _aligner_dir = aligner_dir
+    _accentuator = Accentuator(Path(stress_dir))
+    use_bf16 = precision == "bf16" or (precision == "auto" and cpu_has_bf16())
+    _autocast = torch.bfloat16 if use_bf16 else None
+
+    started = time.time()
+    CFM, DiT, get_tokenizer, _ = _import_f5()
+    vocab_char_map, vocab_size = get_tokenizer(str(Path(model_dir) / "vocab.txt"), "custom")
+    model = CFM(
+        transformer=DiT(**MODEL_CONFIG, text_num_embeds=vocab_size, mel_dim=100),
+        mel_spec_kwargs=dict(
+            n_fft=1024, hop_length=HOP_LENGTH, win_length=1024, n_mel_channels=100,
+            target_sample_rate=SAMPLE_RATE, mel_spec_type="vocos",
+        ),
+        odeint_kwargs=dict(method="euler"),
+        vocab_char_map=vocab_char_map,
+    )
+    model.load_state_dict(load_file(str(_weights_file(Path(model_dir)))))
+    _model = model.eval()
+
+    vocoder = Vocos.from_hparams(str(Path(vocos_dir) / "config.yaml"))
+    vocoder.load_state_dict(torch.load(str(Path(vocos_dir) / "pytorch_model.bin"), map_location="cpu", weights_only=True))
+    _vocoder = vocoder.eval()
+    import gc
+
+    gc.collect()
+    log.info(
+        "Voice model loaded in %.0f s (%d threads, %s, %d steps, %d MB RAM)",
+        time.time() - started, _threads, "bfloat16" if use_bf16 else "float32", _steps, _rss_mb(),
+    )
+
+
+def ping() -> bool:
+    return _model is not None
+
+
+# --------------------------------------------------------------------------- text
+
+
+def spoken_form(text: str) -> str:
+    """What the model is given to read: numbers and Latin as Russian words, every stress marked."""
+    from .normalize import normalize
+
+    return _accentuator.mark(normalize(text))
+
+
+# --------------------------------------------------------------------------- listening (Whisper)
+
+
+def _get_whisper() -> Any:
+    global _whisper
+    if _whisper is None:
+        from faster_whisper import WhisperModel
+
+        _whisper = WhisperModel(_whisper_dir, device="cpu", compute_type="int8", cpu_threads=_threads)
+    return _whisper
+
+
+def _to_16k(wav_24k: Any) -> Any:
+    import librosa
+
+    return librosa.resample(wav_24k, orig_sr=SAMPLE_RATE, target_sr=16000)
+
+
+def _transcribe(wav_24k: Any) -> tuple[list, str]:
+    """Word-level transcript of the user's recording. Returns (words, language code)."""
+    from .reference import Word
+
+    segments, info = _get_whisper().transcribe(
+        _to_16k(wav_24k), beam_size=5, word_timestamps=True, vad_filter=True, condition_on_previous_text=False
+    )
+    words: list[Word] = []
+    for seg in segments:
+        if seg.no_speech_prob > 0.6 and seg.avg_logprob < -1.0:
+            continue          # most likely not speech at all
+        for w in seg.words or []:
+            words.append(Word(float(w.start), float(w.end), w.word, float(w.probability)))
+    return words, info.language
+
+
+def _heard(wav_24k: Any) -> str:
+    """What a listener hears in a generated clip (used to check it)."""
+    segments, _ = _get_whisper().transcribe(
+        _to_16k(wav_24k), language="ru", beam_size=5, vad_filter=False, condition_on_previous_text=False
+    )
+    return " ".join(seg.text.strip() for seg in segments)
+
+
+def _get_aligner() -> tuple[Any, dict]:
+    global _aligner
+    if _aligner is None:
+        import json
+
+        from transformers import Wav2Vec2ForCTC
+
+        model = Wav2Vec2ForCTC.from_pretrained(_aligner_dir).eval()
+        vocab = json.loads((Path(_aligner_dir) / "vocab.json").read_text(encoding="utf-8"))
+        _aligner = (model, vocab)
+    return _aligner
+
+
+def _align(wav_24k: Any, spoken_text: str) -> list | None:
+    """(word, start, end, score) for every word of ``spoken_text`` in the clip (forced
+    alignment); None when the text does not fit the audio at all."""
+    import torch
+
+    from .align import align_words
+
+    model, vocab = _get_aligner()
+    audio = _to_16k(wav_24k)
+    audio = (audio - audio.mean()) / max(float(audio.std()), 1e-7)
+    with torch.inference_mode():
+        log_probs = torch.log_softmax(model(torch.from_numpy(audio)[None]).logits[0], dim=-1).numpy()
+    return align_words(log_probs, vocab, spoken_text, len(audio) / 16000, blank=vocab.get("<pad>", 0))
+
+
+# --------------------------------------------------------------------------- cloning
+
+
+def make_voice(sample_wav: str, out_path: str) -> dict:
+    """Pick the reference clip from a recording, transcribe it and save the voice."""
+    import numpy as np
+    import soundfile as sf
+    import torch
+
+    from .reference import pick_reference_window, window_text
+
+    started = time.time()
+    wav, sr = sf.read(sample_wav, dtype="float32", always_2d=True)
+    wav = wav.mean(axis=1)
+    if sr != SAMPLE_RATE:
+        raise ValueError(f"expected {SAMPLE_RATE} Hz sample, got {sr}")
+
+    words, language = _transcribe(wav)
+    # The reference is processed together with every generated unit, so a compact clip keeps
+    # generation fast; 6-10 s is plenty for this model.
+    picked = pick_reference_window(words, min_len=5.0, target=8.0, max_len=10.5)
+    if picked is None:
+        raise VoiceError(
+            "Не удалось расслышать речь в записи. Пришлите запись, где человек чётко говорит "
+            "хотя бы 5–10 секунд, без громкой музыки."
+        )
+    words = [w for w in words if w.text.strip()]
+    i, j = picked
+    t0 = max(0.0, words[i].start - 0.15)
+    t1 = min(len(wav) / sr, words[j].end + 0.25)
+    clip = wav[int(t0 * sr) : int(t1 * sr)]
+    text = window_text(words, i, j)
+    if len(clip) < 2 * sr or len(text) < 8:
+        raise VoiceError(
+            "В записи слишком мало разборчивой речи. Пришлите запись, где человек говорит "
+            "хотя бы 5–10 секунд подряд."
+        )
+    clip = np.concatenate([clip, np.zeros(int(0.05 * sr), dtype=np.float32)])
+    marked = spoken_form(text).rstrip()
+    if not marked.endswith((".", "!", "?", "…")):
+        marked += "."
+    voice = {
+        "version": 2,
+        "audio": torch.from_numpy(clip.copy()),
+        "ref_text": text,
+        "ref_marked": marked + " ",
+        "ref_seconds": len(clip) / sr,
+        "language": language,
+    }
+    tmp = out_path + ".tmp"
+    torch.save(voice, tmp)
+    os.replace(tmp, out_path)
+    info = {
+        "ref_seconds": round(len(clip) / sr, 1),
+        "ref_from": round(t0, 1),
+        "language": language,
+        "ref_text": text,
+        "seconds_taken": round(time.time() - started, 1),
+    }
+    log.info("Voice made: %s", {k: v for k, v in info.items() if k != "ref_text"})
+    return info
+
+
+# --------------------------------------------------------------------------- speaking
+
+
+def _load_voice(path: str) -> dict:
+    import torch
+
+    key = (path, os.path.getmtime(path))
+    if key not in _voice_cache:
+        if len(_voice_cache) > 32:
+            _voice_cache.clear()
+        _voice_cache[key] = torch.load(path, map_location="cpu", weights_only=True)
+    return _voice_cache[key]
+
+
+def planned_frames(ref_frames: int, ref_text: str, gen_text: str, speed: float) -> int:
+    """Total length (reference + new speech) in mel frames. The new part gets as much time per
+    character as the speaker took in the reference — that is what clones the tempo."""
+    gen_bytes = len(gen_text.encode("utf-8"))
+    if gen_bytes < 10:
+        speed = speed * 0.3                               # very short texts need room, or they get clipped
+    frames = ref_frames + int(ref_frames / max(len(ref_text.encode("utf-8")), 1) * gen_bytes / speed)
+    # Sentences inside the unit: given a little extra time the model makes a real pause there.
+    inner_sentences = len(INNER_SENTENCE_END.findall(gen_text.strip()))
+    return frames + int(inner_sentences * INNER_SENTENCE_BONUS * SAMPLE_RATE / HOP_LENGTH)
+
+
+def _synthesize(voice: dict, marked_text: str, speed: float, seed: int) -> Any:
+    """One unit of stress-marked text -> waveform (float32, 24 kHz)."""
+    import contextlib
+
+    import torch
+
+    convert = _import_f5()[3]
+    audio = voice["audio"].unsqueeze(0)
+    rms = float(torch.sqrt(torch.mean(torch.square(audio))))
+    if 0 < rms < TARGET_RMS:
+        audio = audio * TARGET_RMS / rms
+    ref_text = voice["ref_marked"]
+    ref_frames = audio.shape[-1] // HOP_LENGTH
+    duration = planned_frames(ref_frames, ref_text, marked_text, speed)
+    precision = torch.autocast("cpu", dtype=_autocast) if _autocast is not None else contextlib.nullcontext()
+    with torch.inference_mode():
+        with precision:
+            generated, _ = _model.sample(
+                cond=audio,
+                text=convert([ref_text + marked_text]),
+                duration=duration,
+                steps=_steps,
+                cfg_strength=2.0,
+                sway_sampling_coef=-1.0,
+                seed=seed,
+            )
+        # Decode with a little of the reference before the new speech and cut it off afterwards:
+        # a vocoder that starts exactly on the first sound smears that sound.
+        context = min(VOCODER_CONTEXT_FRAMES, ref_frames)
+        mel = generated.to(torch.float32)[:, ref_frames - context :, :].permute(0, 2, 1)
+        wav = _vocoder.decode(mel).squeeze(0).numpy()[context * HOP_LENGTH :]
+    if 0 < rms < TARGET_RMS:
+        wav = wav * rms / TARGET_RMS
+    return wav
+
+
+def synthesize_batch(
+    voice_path: str,
+    texts: list[str],
+    out_wavs: list[str],
+    speed: float = 1.0,
+    pause_kinds: list[str] | None = None,
+    pauses: dict | None = None,
+) -> list[dict]:
+    """Speak text units with the given voice, one WAV per unit.
+
+    Every unit is checked twice: the alignment model says whether each word is clearly there,
+    and Whisper whether anything was repeated, added or cut off. A unit that fails is generated
+    again (up to MAX_ATTEMPTS, the best attempt wins). Then punctuation is enforced: pauses after commas etc. inside the
+    unit are lengthened where the model rushed, and the unit ends with the pause its final
+    punctuation asks for (``pause_kinds``; durations in ``pauses``, see ``PauseSettings``).
+    """
+    import numpy as np
+    import soundfile as sf
+
+    from .align import acoustic_check
+    from .normalize import normalize
+    from .pauses import PauseSettings, TimedWord, enforce_pauses, listening_check, room_tone, trim_silence
+    from .stress import strip_marks
+
+    voice = _load_voice(voice_path)
+    settings = PauseSettings(**pauses) if pauses else None
+    kinds = pause_kinds or [""] * len(texts)
+    started = time.time()
+    results: list[dict] = []
+    added = 0.0
+    for index, (text, out, kind) in enumerate(zip(texts, out_wavs, kinds)):
+        marked = spoken_form(text)                 # what the model reads: stress marks, no digits or Latin
+        plain = strip_marks(marked)                # the same words without the marks
+        best: dict | None = None
+        for attempt in range(MAX_ATTEMPTS):
+            # A retry gets another random start and a little more time per word.
+            wav = _synthesize(voice, marked, speed * (1.0 - 0.07 * attempt), seed=1000 * attempt + index)
+            audible = len(wav) > SAMPLE_RATE // 2
+            aligned = _align(wav, plain) if audible else None
+            acoustic = acoustic_check(aligned)                       # is every word clearly there?
+            heard = listening_check(plain, normalize(_heard(wav))) if audible else {
+                "ratio": 0.0, "first": False, "last": False, "extra": 0, "ok": False}   # nothing repeated or added?
+            # The acoustic model is the judge of missing words, so the recogniser's own word
+            # count only has to be roughly right; it decides about edges and repetitions.
+            ok = (acoustic["ok"] and heard["first"] and heard["last"] and heard["extra"] <= 1
+                  and heard["ratio"] >= 0.6)
+            rank = (2.0 * ok + heard["ratio"] + 0.15 * heard["first"] + 0.15 * heard["last"]
+                    - 0.1 * heard["extra"] + 0.05 * max(acoustic["worst"], -10.0))
+            if best is None or rank > best["rank"]:
+                best = {"wav": wav, "aligned": aligned, "heard": heard, "acoustic": acoustic, "ok": ok,
+                        "rank": rank, "attempts": attempt + 1}
+            if ok:
+                break
+            log.warning("Unit failed the check (heard %s, acoustic %s) — generating again", heard, acoustic)
+        assert best is not None
+        wav, stats = best["wav"], {}
+        if settings is not None:
+            if best["aligned"]:
+                words = [TimedWord(start, end, word) for word, start, end, _ in best["aligned"]]
+                wav, stats = enforce_pauses(wav, SAMPLE_RATE, plain, words, settings, boundary_slack=0.02)
+                added += stats.get("added_s", 0.0)
+            wav = trim_silence(wav, SAMPLE_RATE)
+            tail = settings.for_kind(kind)
+            if tail > 0:
+                wav = np.concatenate([wav, room_tone(wav, SAMPLE_RATE, int(tail * SAMPLE_RATE))])
+        sf.write(out, wav, SAMPLE_RATE, subtype="PCM_16")
+        results.append({"seconds": len(wav) / SAMPLE_RATE, "attempts": best["attempts"],
+                        "words": best["heard"]["ratio"], "ok": best["ok"], "pauses": stats})
+    audio = sum(r["seconds"] for r in results)
+    took = time.time() - started
+    log.info(
+        "%d unit(s): %.1f s audio in %.1f s (x%.2f realtime), %d MB RAM, words heard=%s, attempts=%s, "
+        "pauses extended=%d (+%.1f s)",
+        len(texts), audio, took, took / max(audio, 0.1), _rss_mb(), [r["words"] for r in results],
+        [r["attempts"] for r in results], sum(r["pauses"].get("extended", 0) for r in results), added,
+    )
+    return results
+
+
+def benchmark() -> dict:
+    """Diagnostic: time one typical unit with a synthetic reference (no recording needed)."""
+    import torch
+
+    torch.manual_seed(0)
+    voice = {
+        "audio": 0.05 * torch.randn(8 * SAMPLE_RATE),
+        "ref_marked": "+Это прим+ерный т+екст обр+азца, кот+орый н+ужен т+олько для зам+ера ск+орости раб+оты. ",
+    }
+    text = spoken_form(
+        "Вчера вечером мы долго гуляли по набережной, разговаривали обо всём на свете "
+        "и совсем не заметили, как наступила ночь."
+    )
+    started = time.time()
+    wav = _synthesize(voice, text, 1.0, seed=0)
+    took = time.time() - started
+    audio = len(wav) / SAMPLE_RATE
+    result = {"audio_s": round(audio, 1), "took_s": round(took, 1), "x_realtime": round(took / max(audio, 0.1), 2),
+              "chars_per_s": round(117 / took, 1), "rss_mb": _rss_mb(), "threads": _threads, "steps": _steps,
+              "precision": "bfloat16" if _autocast is not None else "float32"}
+    log.info("Benchmark: %s", result)
+    return result

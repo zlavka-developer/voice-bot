@@ -1,7 +1,7 @@
-"""The real Qwen3-TTS + Whisper models, end to end through the Telegram handlers.
+"""The real models (ESpeech-TTS, Whisper, aligner, RUAccent), end to end through the handlers.
 
-Slow (loads ~3 GB of models, runs on CPU). Skipped unless the models are present:
-set VOICE_BOT_MODELS_DIR or put them in .models/ (qwen3-tts-0.6b, whisper-small).
+Slow (loads ~4 GB of models, runs on CPU). Skipped unless the models are present:
+set VOICE_BOT_MODELS_DIR or put them in .models/ (see MODEL_REPOS in bot/engine.py).
 The reference "recording" is real speech when VOICE_BOT_TEST_SPEECH points to a WAV file;
 otherwise the test only checks that a tone is rejected as "no speech".
 """
@@ -17,15 +17,17 @@ from aiogram.methods import SendAudio
 from bot.__main__ import build_engine
 from bot.audio import probe_duration
 from bot.config import Settings
-from bot.engine import detect_language
+from bot.engine import ALIGNER_REPO, TTS_REPO, VOCODER_REPO, WHISPER_REPO
 
 from .test_flow import USER_ID, Harness
 
 MODELS_DIR = Path(os.getenv("VOICE_BOT_MODELS_DIR", Path(__file__).parent.parent / ".models"))
 SPEECH = os.getenv("VOICE_BOT_TEST_SPEECH", "")
-have_models = (MODELS_DIR / "qwen3-tts-0.6b" / "model.safetensors").is_file() and (
-    MODELS_DIR / "whisper-small" / "model.bin"
-).is_file()
+have_models = all(
+    (MODELS_DIR / repo[2] / name).is_file()
+    for repo, name in ((TTS_REPO, "vocab.txt"), (VOCODER_REPO, "config.yaml"), (WHISPER_REPO, "model.bin"),
+                       (ALIGNER_REPO, "pytorch_model.bin"))
+)
 needs_models = pytest.mark.skipif(not have_models, reason=f"models not found in {MODELS_DIR}")
 
 
@@ -36,19 +38,10 @@ TEXT = (
 )
 
 
-def test_detect_language() -> None:
-    assert detect_language("Привет, как дела?") == "ru"
-    assert detect_language("Hello there") == "en"
-    assert detect_language("Привет, John!") == "ru"
-    assert detect_language("12345") == "ru"
-
-
 def make_harness(tmp_path: Path) -> tuple[Harness, Settings]:
     settings = Settings(telegram_token="42:TEST", data_dir=tmp_path / "data", idle_unload_minutes=0)
     engine = build_engine(settings)
-    engine.tts_dir = MODELS_DIR / "qwen3-tts-0.6b"      # use the already-downloaded models
-    engine.whisper_dir = MODELS_DIR / "whisper-small"
-    engine.stress_dir = MODELS_DIR / "ruaccent"         # downloaded there on first use
+    engine.models_dir = MODELS_DIR                      # use the already-downloaded models
     engine.model_ready = lambda: True                   # type: ignore[method-assign]
     return Harness(settings, engine), settings
 
@@ -73,7 +66,7 @@ async def test_clone_and_speak_with_real_model(tmp_path: Path) -> None:
         await h.send_voice(Path(SPEECH))
         await h.press("consent:yes")
         assert "Голос клонирован" in h.tg.last_text(), h.tg.texts()
-        assert (settings.voices_dir / f"{USER_ID}.qwen.pt").is_file()
+        assert (settings.voices_dir / f"{USER_ID}.f5.pt").is_file()
 
         await h.send_text(TEXT)
         [audio] = h.tg.of(SendAudio)

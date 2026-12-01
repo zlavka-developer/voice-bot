@@ -1,12 +1,11 @@
-"""Voice cloning engine: Qwen3-TTS running locally in a worker process.
+"""Voice cloning engine: ESpeech-TTS (F5-TTS, Russian, stress-aware) in a worker process.
 
-* Voices are stored on disk: ``<voices_dir>/<telegram user id>.qwen.pt`` (cloning prompt).
+* Voices are stored on disk: ``<voices_dir>/<telegram user id>.f5.pt`` (reference clip + text).
 * The models are downloaded from Hugging Face on first start into ``models_dir``.
-* All jobs go through one worker process, one at a time (CPU-bound anyway); long texts are
-  split into sentence-sized chunks that are generated several at a time (batching is what
-  makes CPU inference fast enough).
+* All jobs go through one worker process, one at a time (CPU-bound anyway); a text is split
+  into sentence-sized units that are generated one after another.
 * When idle for ``idle_unload_seconds`` the worker is stopped to free ~5 GB of RAM;
-  the next request starts it again (takes ~20-60 s to load the model).
+  the next request starts it again (takes ~10-30 s to load the models).
 """
 
 from __future__ import annotations
@@ -16,8 +15,10 @@ import logging
 import math
 import multiprocessing
 import os
-import re
 import shutil
+import subprocess
+import sys
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ProcessPoolExecutor
@@ -26,15 +27,23 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from . import qwen_worker
+from . import tts_worker
 from .pauses import PauseSettings, split_units
 
 log = logging.getLogger(__name__)
 
-TTS_REPO = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"      # voice cloning model (Apache-2.0)
-WHISPER_REPO = "Systran/faster-whisper-small"   # transcribes the reference recording (MIT)
+# (repository, files or None for everything, folder under models_dir)
+TTS_REPO = ("ESpeech/ESpeech-TTS-1_RL-V2", [tts_worker.CHECKPOINT_NAME, "vocab.txt"], "espeech-rlv2")  # Apache-2.0
+VOCODER_REPO = ("charactr/vocos-mel-24khz", ["config.yaml", "pytorch_model.bin"], "vocos-mel-24khz")       # MIT
+WHISPER_REPO = ("Systran/faster-whisper-small", None, "whisper-small")                                      # MIT
+ALIGNER_REPO = (
+    "bond005/wav2vec2-large-ru-golos",                                                                      # Apache-2.0
+    ["config.json", "preprocessor_config.json", "pytorch_model.bin", "vocab.json"],
+    "wav2vec2-ru",
+)
+MODEL_REPOS = (WHISPER_REPO, VOCODER_REPO, ALIGNER_REPO, TTS_REPO)
+OBSOLETE_MODEL_DIRS = ("xtts_v2", "qwen3-tts-0.6b")       # models of the previous engines
 READY_MARKER = ".download-complete"
-SUPPORTED_LANGUAGES = set(qwen_worker.LANGUAGES)
 
 ProgressCallback = Callable[[int, int], Awaitable[None]]
 
@@ -60,21 +69,14 @@ def effective_cpus() -> int:
     return max(1, cpus)
 
 
-# Characters per generated chunk: long enough for natural intonation, short enough to stay
-# stable and to batch well.
-CHAR_LIMITS = {"zh": 80, "zh-cn": 80, "ja": 80, "ko": 100}
-DEFAULT_CHAR_LIMIT = 200
-def split_text(text: str, language: str) -> list[str]:
+# Characters per generated unit: the model was trained on clips up to ~30 s including the
+# reference, so a unit must stay well under 20 s of speech.
+UNIT_CHAR_LIMIT = 200
+
+
+def split_text(text: str) -> list[str]:
     """Texts of the units ``text`` is generated in (see ``pauses.split_units``)."""
-    return [u.text for u in split_units(text, CHAR_LIMITS.get(language, DEFAULT_CHAR_LIMIT))]
-
-
-def detect_language(text: str, default: str = "ru") -> str:
-    cyrillic = len(re.findall(r"[а-яёА-ЯЁ]", text))
-    latin = len(re.findall(r"[a-zA-Z]", text))
-    if cyrillic == 0 and latin > 0:
-        return "en"
-    return default
+    return [u.text for u in split_units(text, UNIT_CHAR_LIMIT)]
 
 
 class VoiceEngine:
@@ -83,31 +85,27 @@ class VoiceEngine:
         *,
         voices_dir: Path,
         models_dir: Path,
-        language: str = "auto",
         threads: int = 0,
-        batch_size: int = 4,
+        batch_size: int = 2,
         idle_unload_seconds: int = 600,
-        temperature: float = 0.9,
+        steps: int = 8,
+        precision: str = "auto",
+        speed: float = 1.0,
         pauses: PauseSettings | None = PauseSettings(),
-        fix_stress: bool = True,
     ):
         self.voices_dir = voices_dir
         self.models_dir = models_dir
-        self.tts_dir = models_dir / "qwen3-tts-0.6b"
-        self.whisper_dir = models_dir / "whisper-small"
-        # Russian stress helper (RUAccent); its files are fetched by the worker on first use.
-        self.stress_dir = models_dir / "ruaccent" if fix_stress else None
-        self.language = language
         self.threads = threads or effective_cpus()
-        self.batch_size = max(1, batch_size)
+        self.batch_size = max(1, batch_size)       # units per worker call = how often progress is reported
         self.idle_unload_seconds = idle_unload_seconds
-        self.temperature = temperature
+        self.steps = steps
+        self.precision = precision
+        self.speed = speed
         self.pauses = pauses        # None = leave pacing entirely to the model
 
         # Measured generation speed (seconds per character), refined after every request and
-        # used only for the "about N minutes" estimate. One chunk alone is slower per character
-        # than several chunks generated together.
-        self._sec_per_char = {False: 0.12, True: 0.06}   # key: was the text batched?
+        # used only for the "about N minutes" estimate.
+        self._sec_per_char = 0.12
 
         self._executor: ProcessPoolExecutor | None = None
         self._lock = asyncio.Lock()
@@ -116,6 +114,9 @@ class VoiceEngine:
         self._prepare_task: asyncio.Task[None] | None = None
         self._idle_task: asyncio.Task[None] | None = None
         self.voices_dir.mkdir(parents=True, exist_ok=True)
+
+    def _dir(self, repo: tuple) -> Path:
+        return self.models_dir / repo[2]
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -133,26 +134,53 @@ class VoiceEngine:
         self._shutdown_worker()
 
     def model_ready(self) -> bool:
-        return all((d / READY_MARKER).is_file() for d in (self.tts_dir, self.whisper_dir))
+        return all((self._dir(repo) / READY_MARKER).is_file() for repo in MODEL_REPOS)
 
     async def _prepare(self) -> None:
         if self.model_ready():
             return
-        log.info("Downloading models (~3 GB) into %s …", self.models_dir)
+        log.info("Downloading models (~5 GB) into %s …", self.models_dir)
         await asyncio.to_thread(self._download_models)
         log.info("Models downloaded")
 
     def _download_models(self) -> None:
         from huggingface_hub import snapshot_download
 
-        # Free the volume from the previous engine's model before downloading the new ones.
-        shutil.rmtree(self.models_dir / "xtts_v2", ignore_errors=True)
-        for repo, target in ((WHISPER_REPO, self.whisper_dir), (TTS_REPO, self.tts_dir)):
+        # Free the volume from the previous engines' models before downloading the new ones.
+        for name in OBSOLETE_MODEL_DIRS:
+            shutil.rmtree(self.models_dir / name, ignore_errors=True)
+        for old_voice in self.voices_dir.glob("*.pt"):       # voices made for the previous engines
+            if not old_voice.name.endswith(".f5.pt"):
+                old_voice.unlink(missing_ok=True)
+        for repo in MODEL_REPOS:
+            repo_id, files, _ = repo
+            target = self._dir(repo)
             if (target / READY_MARKER).is_file():
                 continue
             target.mkdir(parents=True, exist_ok=True)
-            snapshot_download(repo, local_dir=str(target))
-            (target / READY_MARKER).write_text(repo)
+            if repo is TTS_REPO:
+                self._download_voice_model(target)
+            else:
+                snapshot_download(repo_id, local_dir=str(target), allow_patterns=files)
+                shutil.rmtree(target / ".cache", ignore_errors=True)
+            (target / READY_MARKER).write_text(repo_id)
+
+    @staticmethod
+    def _download_voice_model(target: Path) -> None:
+        """The published checkpoint is 2.7 GB, of which inference needs half. It is downloaded
+        to temporary storage and only the needed 1.3 GB are written to the models folder, so
+        that everything fits on a small persistent volume."""
+        from huggingface_hub import snapshot_download
+
+        repo_id, files, _ = TTS_REPO
+        with tempfile.TemporaryDirectory(prefix="voicebot-model-") as tmp:
+            snapshot_download(repo_id, local_dir=tmp, allow_patterns=files)
+            shutil.copyfile(Path(tmp) / "vocab.txt", target / "vocab.txt")
+            subprocess.run(
+                [sys.executable, "-m", "bot.convert", str(Path(tmp) / tts_worker.CHECKPOINT_NAME),
+                 str(target / tts_worker.WEIGHTS_NAME)],
+                check=True,
+            )
 
     async def wait_ready(self) -> None:
         self.start()
@@ -179,9 +207,12 @@ class VoiceEngine:
             self._executor = ProcessPoolExecutor(
                 max_workers=1,
                 mp_context=multiprocessing.get_context("spawn"),
-                initializer=qwen_worker.init,
-                initargs=(str(self.tts_dir), str(self.whisper_dir), self.threads,
-                          str(self.stress_dir) if self.stress_dir else ""),
+                initializer=tts_worker.init,
+                initargs=(
+                    str(self._dir(TTS_REPO)), str(self._dir(VOCODER_REPO)), str(self._dir(WHISPER_REPO)),
+                    str(self._dir(ALIGNER_REPO)), str(self.models_dir / "ruaccent"),
+                    self.threads, self.steps, self.precision,
+                ),
             )
         return self._executor
 
@@ -209,7 +240,7 @@ class VoiceEngine:
             raise EngineError(
                 "Нейросеть аварийно завершилась (скорее всего, серверу не хватило памяти — нужно 7+ ГБ RAM)."
             ) from exc
-        except qwen_worker.VoiceError as exc:
+        except tts_worker.VoiceError as exc:
             raise EngineError(str(exc)) from exc
         finally:
             self._last_used = time.monotonic()
@@ -229,7 +260,7 @@ class VoiceEngine:
     # ------------------------------------------------------------------ voices
 
     def _voice_path(self, user_id: int) -> Path:
-        return self.voices_dir / f"{user_id}.qwen.pt"
+        return self.voices_dir / f"{user_id}.f5.pt"
 
     def has_voice(self, user_id: int) -> bool:
         return self._voice_path(user_id).is_file()
@@ -244,26 +275,19 @@ class VoiceEngine:
     async def clone(self, user_id: int, sample_wav: Path) -> dict:
         """Clone the voice in ``sample_wav`` (mono 24 kHz WAV). Returns info about the reference."""
         async with self._job():
-            return await self._call(qwen_worker.make_voice, str(sample_wav), str(self._voice_path(user_id)))
+            return await self._call(tts_worker.make_voice, str(sample_wav), str(self._voice_path(user_id)))
 
-    async def benchmark(self, batch_sizes: list[int]) -> None:
-        """Diagnostic (BENCHMARK_ON_START): log generation speed for the given batch sizes."""
+    async def benchmark(self) -> None:
+        """Diagnostic (BENCHMARK_ON_START): log the generation speed on this server."""
         try:
             async with self._job():
-                for size in batch_sizes:
-                    await self._call(qwen_worker.benchmark, size)
+                await self._call(tts_worker.benchmark)
         except Exception:
             log.exception("Benchmark failed")
 
     def estimate_seconds(self, text: str) -> float:
         """Rough time to voice ``text`` (excluding queue and model loading)."""
-        batched = len(split_text(text, self.language_for(text))) > 1
-        return 3.0 + len(text) * self._sec_per_char[batched]
-
-    def language_for(self, text: str) -> str:
-        if self.language in SUPPORTED_LANGUAGES:
-            return self.language
-        return detect_language(text)
+        return 3.0 + len(text) * self._sec_per_char
 
     async def synthesize(
         self,
@@ -272,36 +296,33 @@ class VoiceEngine:
         workdir: Path,
         on_progress: ProgressCallback | None = None,
     ) -> list[Path]:
-        """Speak ``text`` with the user's voice. Returns WAV chunk files in order."""
+        """Speak ``text`` with the user's voice. Returns WAV unit files in order."""
         voice = self._voice_path(user_id)
         if not voice.is_file():
             raise EngineError("Голос не найден — пришлите видео или аудио ещё раз.")
-        language = self.language_for(text)
         async with self._job():
-            units = split_units(text, CHAR_LIMITS.get(language, DEFAULT_CHAR_LIMIT))
-            chunks = [u.text for u in units]
+            units = split_units(text, UNIT_CHAR_LIMIT)
+            texts = [u.text for u in units]
             kinds = [u.pause_kind for u in units]
             pauses = vars(self.pauses) if self.pauses else None
-            files = [workdir / f"chunk{i:04d}.wav" for i in range(1, len(chunks) + 1)]
+            files = [workdir / f"chunk{i:04d}.wav" for i in range(1, len(units) + 1)]
             was_loaded, started = self.loaded, time.monotonic()
-            for start in range(0, len(chunks), self.batch_size):
+            for start in range(0, len(units), self.batch_size):
                 if on_progress:
-                    await on_progress(start, len(chunks))
+                    await on_progress(start, len(units))
                 stop = start + self.batch_size
                 await self._call(
-                    qwen_worker.synthesize_batch,
+                    tts_worker.synthesize_batch,
                     str(voice),
-                    chunks[start:stop],
-                    language,
+                    texts[start:stop],
                     [str(f) for f in files[start:stop]],
-                    self.temperature,
+                    self.speed,
                     kinds[start:stop],
                     pauses,
                 )
             if on_progress:
-                await on_progress(len(chunks), len(chunks))
+                await on_progress(len(units), len(units))
             if was_loaded and len(text) >= 20:      # don't learn from runs that include model loading
                 measured = (time.monotonic() - started) / len(text)
-                key = len(chunks) > 1
-                self._sec_per_char[key] = 0.5 * self._sec_per_char[key] + 0.5 * measured
+                self._sec_per_char = 0.5 * self._sec_per_char + 0.5 * measured
             return files

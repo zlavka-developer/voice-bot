@@ -490,7 +490,7 @@ async def on_text(
             async with ChatActionSender(bot=bot, chat_id=message.chat.id, action=action, interval=4.5):
                 chunks = await engine.synthesize(user_id, text, workdir, _Progress(status, len(text)))
                 out = workdir / ("result.ogg" if voice_message else "result.mp3")
-                await encode_chunks(chunks, out, voice_message, speed=settings.speed)
+                await encode_chunks(chunks, out, voice_message)
                 data = out.read_bytes()
                 if voice_message:
                     await message.reply_voice(BufferedInputFile(data, filename="voice.ogg"))

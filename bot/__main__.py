@@ -36,13 +36,13 @@ def build_engine(settings: Settings) -> VoiceEngine:
     return VoiceEngine(
         voices_dir=settings.voices_dir,
         models_dir=settings.models_dir,
-        language=settings.language,
         threads=settings.threads,
         batch_size=settings.batch_size,
         idle_unload_seconds=settings.idle_unload_minutes * 60,
-        temperature=settings.temperature,
+        steps=settings.steps,
+        precision=settings.precision,
+        speed=settings.speed,
         pauses=pause_settings(settings),
-        fix_stress=settings.fix_stress,
     )
 
 
@@ -107,11 +107,9 @@ async def main() -> None:
         )
 
     engine = build_engine(settings)
-    engine.start()  # downloads the models on first run (~3 GB) in the background
-    benchmark = os.getenv("BENCHMARK_ON_START", "").strip()
-    if benchmark:  # diagnostic, e.g. BENCHMARK_ON_START=1,4,8 logs the speed for these batch sizes
-        sizes = [int(x) for x in benchmark.split(",") if x.strip().isdigit() and int(x) > 0]
-        benchmark_task = asyncio.create_task(engine.benchmark(sizes or [settings.batch_size]))
+    engine.start()  # downloads the models on first run (~5 GB) in the background
+    if os.getenv("BENCHMARK_ON_START", "").strip():   # diagnostic: log the generation speed of this server
+        benchmark_task = asyncio.create_task(engine.benchmark())
         benchmark_task.add_done_callback(lambda t: t.cancelled() or t.exception())
     bot = Bot(settings.telegram_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = build_dispatcher(settings, engine)
@@ -132,7 +130,7 @@ async def main() -> None:
         except Exception as exc:  # noqa: BLE001 — e.g. the owner has not opened the bot yet
             log.warning("Could not set the owner menu for %s: %s", admin_id, exc)
     me = await bot.get_me()
-    log.info("Bot @%s started (Qwen3-TTS, data in %s, max %d chars)", me.username, settings.data_dir, settings.max_text_chars)
+    log.info("Bot @%s started (ESpeech-TTS, data in %s, max %d chars)", me.username, settings.data_dir, settings.max_text_chars)
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:

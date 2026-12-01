@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg sox \
+    && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -13,16 +13,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # CPU-only PyTorch (~200 MB instead of several GB of CUDA libraries)
-RUN pip install --no-cache-dir torch==2.8.0 torchaudio==2.8.0 \
+RUN pip install --no-cache-dir torch==2.15.0 torchaudio==2.11.0 \
         --index-url https://download.pytorch.org/whl/cpu
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
-    && pip install --no-cache-dir --no-deps qwen-tts==0.1.1
+    && pip install --no-cache-dir --no-deps f5-tts==1.2.0
 
 COPY bot ./bot
 
-# Cloned voices and the models (~3 GB, downloaded on first start) live in /data — mount a
+# Cloned voices and the models (~4 GB, downloaded on first start) live in /data — mount a
 # persistent volume there (docker run -v ...:/data, or a Railway Volume) so they survive
 # restarts and redeploys. No VOLUME directive: Railway rejects it.
 

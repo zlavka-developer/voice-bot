@@ -126,24 +126,35 @@ def _split_long(sentence: str, limit: int) -> list[str]:
     return _pack(parts, limit)
 
 
-def split_units(text: str, limit: int = 200, merge_below: int = 30) -> list[Unit]:
+def split_units(text: str, limit: int = 200, merge_below: int = 12) -> list[Unit]:
     """Split text into units to generate one by one, each with the pause that must follow it.
 
-    A unit is normally one sentence. Very short sentences are merged with a neighbour (tiny
-    generations are less stable); sentences longer than ``limit`` are cut at commas.
+    A unit is one sentence: the voice model is at its most reliable on single sentences
+    (several short sentences in one go made it swallow words in tests). Only a tiny sentence
+    ("Да.", "Привет!") is joined to its neighbour; sentences longer than ``limit`` are cut at
+    commas.
     """
     units: list[Unit] = []
     paragraphs = [p for p in re.split(r"\s*\n+\s*", text.strip()) if p.strip()]
     for p_index, paragraph in enumerate(paragraphs):
         sentences = [" ".join(s.split()) for s in _SENTENCE_SPLIT.split(paragraph) if s and s.strip()]
         merged: list[str] = []
+        carry = ""                                   # a tiny sentence waiting to join the next one
         for sentence in sentences:
-            if merged and len(merged[-1]) + 1 + len(sentence) <= limit and (
-                len(sentence) < merge_below or len(merged[-1]) < merge_below
-            ):
-                merged[-1] = f"{merged[-1]} {sentence}"
+            if carry and len(carry) + 1 + len(sentence) <= limit:
+                sentence, carry = f"{carry} {sentence}", ""
+            elif carry:
+                merged.append(carry)
+                carry = ""
+            if len(sentence) < merge_below:
+                carry = sentence
             else:
                 merged.append(sentence)
+        if carry:                                    # a tiny last sentence joins the previous one
+            if merged and len(merged[-1]) + 1 + len(carry) <= limit:
+                merged[-1] = f"{merged[-1]} {carry}"
+            else:
+                merged.append(carry)
         for s_index, sentence in enumerate(merged):
             pieces = _split_long(sentence, limit)
             for k, piece in enumerate(pieces):
@@ -232,13 +243,16 @@ def room_tone(wav: np.ndarray, sr: int, n: int, seed: int = 0) -> np.ndarray:
     return tone.astype(np.float32)
 
 
-def trim_silence(wav: np.ndarray, sr: int, keep: float = 0.03) -> np.ndarray:
-    """Remove leading/trailing silence, keeping ``keep`` seconds of margin."""
+def trim_silence(wav: np.ndarray, sr: int, keep: float = 0.08) -> np.ndarray:
+    """Remove leading/trailing silence, keeping ``keep`` seconds of margin.
+
+    The threshold is well below the pause threshold and the margin is generous: soft sounds at
+    the edges of speech ("с", "ф", "х") are quiet and must not be cut off."""
     hop = 0.01
     env = rms_envelope(wav, sr, hop)
     if len(env) == 0:
         return wav
-    thr = quiet_threshold(env)
+    thr = 0.35 * quiet_threshold(env)
     loud = np.nonzero(env >= thr)[0]
     if len(loud) == 0:
         return wav
@@ -272,8 +286,13 @@ def enforce_pauses(
     words: list[TimedWord],
     settings: PauseSettings,
     fade: float = 0.012,
+    boundary_slack: float = 0.12,
 ) -> tuple[np.ndarray, dict]:
     """Lengthen the pauses after punctuated words to at least the configured duration.
+
+    ``boundary_slack`` says how far from the reported word boundary a cut may be made when
+    there is no silence at all: 0.12 s for coarse timings (Whisper), about 0.02 s for forced
+    alignment, where the boundary is known to lie between one word's end and the next one's start.
 
     Returns the new waveform and statistics: how many punctuation marks were located, how many
     needed a longer pause, and how much silence was added in total.
@@ -309,8 +328,8 @@ def enforce_pauses(
         if run_len:
             frame, through_sound = run_start + run_len // 2, False
         else:                                           # no silence at all: cut at the quietest spot near the boundary
-            b_lo = max(lo, int((this.end - 0.12) / hop))
-            b_hi = min(hi, int((nxt.start + 0.12) / hop) + 1)
+            b_lo = max(lo, int((this.end - boundary_slack) / hop))
+            b_hi = min(hi, int((nxt.start + boundary_slack) / hop) + 1)
             if b_hi <= b_lo:
                 b_lo, b_hi = lo, hi
             frame, through_sound = b_lo + int(np.argmin(env[b_lo:b_hi])), True
@@ -354,3 +373,27 @@ def measure_pauses(wav: np.ndarray, sr: int, text: str, words: list[TimedWord]) 
         hi = min(len(env), int(((words[wi + 1].start + words[wi + 1].end) / 2) / hop) + 1)
         result.append((token.pause_kind, _longest_quiet_run(env, lo, hi, thr)[1] * hop))
     return result
+
+
+def listening_check(text: str, heard: str) -> dict:
+    """Compare what should have been said with what a speech recogniser heard.
+
+    Returns ``ratio`` (share of the text's words heard, in order), whether the ``first`` and
+    ``last`` words were heard (generation artefacts usually clip an edge), ``extra`` (how many
+    more words were heard than written — a repeated word) and an overall ``ok``.
+    """
+    want = [t.norm for t in tokenize(text + " конец")[:-1]]        # keep the real last word
+    got = [w for w in (_norm(x) for x in heard.split()) if w]
+    if len(want) < 3:
+        return {"ratio": 1.0, "first": True, "last": True, "extra": 0, "ok": True}
+    matcher = difflib.SequenceMatcher(a=want, b=got, autojunk=False)
+    matched = {block.a + k for block in matcher.get_matching_blocks() for k in range(block.size)}
+    ratio = len(matched) / len(want)
+    # A recogniser often drops a one- or two-letter word ("а", "и", "но") at an edge; judge the
+    # edges by the first and last word that is long enough to be heard reliably.
+    long_words = [k for k, word in enumerate(want) if len(word) >= 3]
+    first = long_words[0] in matched if long_words else True
+    last = long_words[-1] in matched if long_words else True
+    extra = max(0, len(got) - len(want))
+    ok = ratio >= 0.7 and first and last and extra <= 1
+    return {"ratio": round(ratio, 2), "first": first, "last": last, "extra": extra, "ok": ok}

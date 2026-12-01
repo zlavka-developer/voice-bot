@@ -64,25 +64,26 @@ class Settings:
     max_text_chars: int = 4000
     # Where cloned voices and the downloaded model are stored (mount a volume here).
     data_dir: Path = Path("data")
-    # "auto" = Russian unless the text is Latin-only (then English); or a fixed code like "ru".
-    language: str = "auto"
     # How much of the uploaded audio is used as the cloning sample.
     max_sample_seconds: int = 60
     min_sample_seconds: int = 5
     # "audio" = mp3 file with a player, "voice" = Telegram voice message (ogg/opus).
     send_as: str = "audio"
     speed: float = 1.0
-    # Russian texts: restore "ё" and make unstressed "о" sound right (see bot/stress.py).
-    fix_stress: bool = True
     # Minimum pauses at punctuation, in milliseconds (all three 0 = leave pacing to the model).
     pause_comma_ms: int = 240
     pause_sentence_ms: int = 500
     pause_paragraph_ms: int = 900
-    temperature: float = 0.9
+    # Sampling steps of the voice model: 8 is the fastest setting without audible loss; 16 is
+    # twice as slow.
+    steps: int = 8
+    # "auto" = bfloat16 when the CPU computes it natively (Intel AMX / AVX512-BF16, ~2.5x
+    # faster), otherwise float32. Can be forced to "bf16" or "fp32".
+    precision: str = "auto"
     # CPU threads for the neural network (0 = all CPUs available to the container).
     threads: int = 0
-    # How many text chunks are generated at once (bigger = faster for long texts, more RAM).
-    batch_size: int = 4
+    # How many text units are generated between progress updates.
+    batch_size: int = 2
     # Unload the model after this many minutes without requests (0 = keep loaded).
     idle_unload_minutes: int = 10
     # Telegram Bot API lets bots download files up to 20 MB.
@@ -113,22 +114,25 @@ class Settings:
             admin_user_ids=_get_ids("ADMIN_USER_IDS"),
             max_text_chars=_get_int("MAX_TEXT_CHARS", 4000),
             data_dir=Path(os.getenv("DATA_DIR", "").strip() or "data"),
-            language=os.getenv("TTS_LANGUAGE", "").strip().lower() or "auto",
             max_sample_seconds=_get_int("MAX_SAMPLE_SECONDS", 60),
             min_sample_seconds=_get_int("MIN_SAMPLE_SECONDS", 5),
             send_as=send_as,
             speed=_get_float("VOICE_SPEED", 1.0),
-            fix_stress=_get_bool("FIX_STRESS", True),
             pause_comma_ms=_get_int("PAUSE_COMMA_MS", 240),
             pause_sentence_ms=_get_int("PAUSE_SENTENCE_MS", 500),
             pause_paragraph_ms=_get_int("PAUSE_PARAGRAPH_MS", 900),
-            temperature=_get_float("VOICE_TEMPERATURE", 0.9),
+            steps=_get_int("TTS_STEPS", 8),
+            precision=os.getenv("TTS_PRECISION", "").strip().lower() or "auto",
             threads=_get_int("TORCH_THREADS", 0),
-            batch_size=_get_int("TTS_BATCH_SIZE", 4),
+            batch_size=_get_int("TTS_BATCH_SIZE", 2),
             idle_unload_minutes=_get_int("IDLE_UNLOAD_MINUTES", 10),
         )
         if settings.max_text_chars < 1:
             raise ConfigError("MAX_TEXT_CHARS должно быть больше 0")
+        if not 4 <= settings.steps <= 64:
+            raise ConfigError("TTS_STEPS должно быть от 4 до 64")
+        if settings.precision not in {"auto", "bf16", "fp32"}:
+            raise ConfigError("TTS_PRECISION должно быть auto, bf16 или fp32")
         if not 1 <= settings.batch_size <= 16:
             raise ConfigError("TTS_BATCH_SIZE должно быть от 1 до 16")
         for name in ("pause_comma_ms", "pause_sentence_ms", "pause_paragraph_ms"):

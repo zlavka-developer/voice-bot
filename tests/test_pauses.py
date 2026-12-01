@@ -8,6 +8,7 @@ from bot.pauses import (
     TimedWord,
     Unit,
     enforce_pauses,
+    listening_check,
     match_ratio,
     measure_pauses,
     split_units,
@@ -54,10 +55,11 @@ def test_paragraph_break_and_ellipsis() -> None:
     assert [u.pause_kind for u in units] == ["ellipsis", "paragraph", ""]
 
 
-def test_short_sentences_are_merged_with_a_neighbour() -> None:
+def test_only_tiny_sentences_are_merged_with_a_neighbour() -> None:
     units = split_units("Да. Нет. Это уже достаточно длинное предложение, чтобы стоять отдельно от остальных.")
-    assert len(units) == 1 or units[0].text.startswith("Да. Нет.")
-    assert all(len(u.text) >= 20 for u in units)
+    assert units[0].text.startswith("Да. Нет.") and all(len(u.text) >= 12 for u in units)
+    units = split_units("Книга на столе. Лампа на проводе. Привет! Это видео про статику.")
+    assert [u.text for u in units] == ["Книга на столе.", "Лампа на проводе.", "Привет! Это видео про статику."]
 
 
 def test_long_sentence_is_cut_at_commas() -> None:
@@ -187,7 +189,7 @@ def test_trim_silence() -> None:
     wav, _ = speech(["раз"], gaps=[])
     padded = np.concatenate([np.zeros(SR, np.float32), wav, np.zeros(SR, np.float32)])
     trimmed = trim_silence(padded, SR)
-    assert 0.3 <= len(trimmed) / SR <= 0.42
+    assert 0.3 <= len(trimmed) / SR <= 0.52
     assert np.max(np.abs(trimmed)) > 0.2
     assert np.array_equal(trim_silence(np.zeros(SR, np.float32), SR), np.zeros(SR, np.float32))
 
@@ -211,3 +213,38 @@ def test_inserted_pauses_carry_room_tone_not_digital_silence() -> None:
     tone = room_tone(wav, SR, SR // 2)
     assert len(tone) == SR // 2 and abs(tone[0]) < 1e-3 and abs(tone[-1]) < 1e-3   # faded ends: no click
     assert np.array_equal(room_tone(np.zeros(SR, np.float32), SR, 100), np.zeros(100, np.float32))
+
+
+def test_listening_check() -> None:
+    text = "Статика — это про вещи, которые не двигаются."
+    assert listening_check(text, "Статика это про вещи которые не двигаются")["ok"]
+    clipped = listening_check(text, "татика это про вещи которые не двигаются")
+    assert not clipped["first"] and not clipped["ok"]              # first sound lost
+    cut = listening_check(text, "Статика это про вещи которые не")
+    assert not cut["last"] and not cut["ok"]                       # ending cut off
+    repeated = listening_check(text, "Статика это это это про вещи которые не двигаются")
+    assert repeated["extra"] == 2 and not repeated["ok"]           # a word repeated
+    assert not listening_check(text, "совсем другие слова здесь звучат сейчас")["ok"]
+    assert listening_check("Да.", "нет")["ok"]                     # too short to judge
+    edge = "А это уже второй абзац, и перед ним пауза."
+    assert listening_check(edge, "это уже второй абзац и перед ним пауза")["ok"]   # a dropped "а" is not a defect
+
+
+def test_soft_sounds_at_the_edges_survive_trimming() -> None:
+    wav, _ = speech(["раз"], gaps=[])
+    soft = 0.012 * np.random.default_rng(3).standard_normal(int(0.12 * SR)).astype(np.float32)   # a quiet "с"
+    padded = np.concatenate([np.zeros(SR // 2, np.float32), soft, wav[int(0.1 * SR):], np.zeros(SR // 2, np.float32)])
+    trimmed = trim_silence(padded, SR)
+    lost = len(padded) - SR - len(trimmed)
+    assert lost < 0.03 * SR                                        # the soft onset is still there
+
+
+def test_precise_boundaries_keep_the_cut_between_the_words() -> None:
+    text = "раз, два"
+    wav, timed = speech(["раз", "два"], gaps=[0.0])                # fused words: the cut goes through sound
+    out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS, boundary_slack=0.02)
+    assert stats["extended"] == 1
+    silent = np.flatnonzero(np.abs(out) < 1e-6)
+    inside = silent[(silent > 0.15 * SR) & (silent < len(out) - 0.15 * SR)]
+    boundary = timed[0].end
+    assert abs(inside[0] / SR - boundary) <= 0.04                  # within the allowed slack of the boundary

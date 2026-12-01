@@ -1,18 +1,29 @@
-# PyTorch and qwen-tts are installed separately (see Dockerfile / README):
-#   pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
-#   pip install --no-deps qwen-tts==0.1.1      (--no-deps: skips its web-demo dependency gradio)
+# Install PyTorch from the CPU index first, then this file, then f5-tts without its
+# training/web-demo dependencies (see Dockerfile / README):
+#   pip install torch==2.15.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements.txt
+#   pip install --no-deps f5-tts==1.2.0
+# Versions are pinned to the combination the bot was tested with.
+torch==2.15.0
+torchaudio==2.11.0
 aiogram>=3.20,<4
 python-dotenv>=1.0
-# runtime dependencies of qwen-tts (voice cloning model)
-transformers==4.57.3
-accelerate==1.12.0
+# what f5-tts needs for inference (voice model ESpeech-TTS)
+x_transformers==2.33.1
+torchdiffeq==0.2.5
+vocos==0.1.0
+pypinyin>=0.50
+rjieba>=0.1.11
+safetensors>=0.4
 librosa>=0.10
 soundfile>=0.12
-sox>=1.5
+# Whisper: transcribes the reference recording and checks generated speech
+faster-whisper==1.2.1
+# wav2vec2 acoustic model for word alignment (pauses); tokenizer for RUAccent
+transformers==4.57.3
+# Russian stress and the letter "ё"
+ruaccent==1.6.0
 onnxruntime>=1.17
-einops>=0.7
-# transcribes the reference recording
-faster-whisper>=1.1,<2
+# numbers -> words
+num2words>=0.5.13
 huggingface_hub>=0.34,<1
-# Russian stress and the letter "ё" (bot/stress.py)
-ruaccent>=1.6,<2

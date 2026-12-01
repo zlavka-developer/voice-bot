@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import pytest
+
 from bot.engine import effective_cpus
-from bot.qwen_worker import expected_frames, frame_cap, frames_ok
+from bot.tts_worker import HOP_LENGTH, SAMPLE_RATE, planned_frames
 from bot.reference import Word, pick_reference_window, window_text
 
 
@@ -73,13 +75,19 @@ def test_window_text_joins_words_cleanly() -> None:
     assert window_text(words, 0, 2) == "Привет, мир!"
 
 
-def test_frame_sanity_limits() -> None:
-    text = "а" * 150                                   # ~10 s of speech -> ~125 frames
-    assert 100 < expected_frames(text) < 150
-    assert frames_ok(text, 125)
-    assert not frames_ok(text, frame_cap(text))       # ran to the limit: the model is rambling
-    assert not frames_ok(text, 20)                    # far too short: text was skipped
-    assert frames_ok("Да.", 12)                       # short texts are not judged on minimum length
+def test_new_speech_gets_the_tempo_of_the_reference() -> None:
+    fps = SAMPLE_RATE / HOP_LENGTH
+    ref_frames = int(8 * fps)                           # an 8-second reference ...
+    ref_text = "а" * 100                                # ... in which 100 letters were spoken
+    total = planned_frames(ref_frames, ref_text, "б" * 50, 1.0)
+    assert (total - ref_frames) / fps == pytest.approx(4.0, abs=0.05)      # half the text: half the time
+    slower = planned_frames(ref_frames, ref_text, "б" * 50, 0.8)
+    assert slower > total                               # speed < 1 gives the words more time
+    one_sentence = planned_frames(ref_frames, ref_text, "б" * 24 + ", " + "б" * 24, 1.0)
+    two_sentences = planned_frames(ref_frames, ref_text, "б" * 24 + ". " + "б" * 24, 1.0)
+    assert (two_sentences - one_sentence) / fps == pytest.approx(0.4, abs=0.05)   # room for a pause between sentences
+    tiny = planned_frames(ref_frames, ref_text, "Да.", 1.0)
+    assert (tiny - ref_frames) / fps > 0.5              # very short replies are not clipped
 
 
 def test_effective_cpus_is_positive() -> None:
@@ -93,6 +101,5 @@ def test_time_estimate_learns_from_measurements(tmp_path) -> None:
     short, long = "Привет, как дела?", "Это предложение. " * 60
     assert engine.estimate_seconds(short) < 10
     before = engine.estimate_seconds(long)
-    engine._sec_per_char[True] = 0.03          # as if batched generation turned out twice as fast
+    engine._sec_per_char = engine._sec_per_char / 2        # as if this server turned out twice as fast
     assert engine.estimate_seconds(long) < before
-    assert engine.estimate_seconds(short) < 10  # single-chunk estimate is tracked separately
