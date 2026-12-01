@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 
-from . import english
+from . import english, units
 
 LETTER_NAMES = {
     "a": "эй", "b": "би", "c": "си", "d": "ди", "e": "и", "f": "эф", "g": "джи", "h": "эйч", "i": "ай",
@@ -38,7 +38,7 @@ _SINGLE = {
 }
 _SYMBOLS = [
     (re.compile(r"№\s*"), " номер "),
-    (re.compile(r"\s*%"), " процентов"),
+    (re.compile(r"\s*%"), " процентов"),               # what is left after units.expand (a bare "%")
     (re.compile(r"\s*&\s*"), " и "),
     (re.compile(r"(?<=\d)\s*\+\s*(?=\d)"), " плюс "),
     (re.compile(r"\s+\+\s+"), " плюс "),
@@ -138,8 +138,11 @@ def _latin_token(match: re.Match[str]) -> str:
 
 def normalize(text: str) -> str:
     """Text ready for accentuation and speaking: no digits, no Latin letters, no special symbols."""
+    text = units.expand(text, number_to_words)
     for pattern, replacement in _SYMBOLS:
         text = pattern.sub(replacement, text)
+    text = re.sub(r"(?<=\d)(?=[A-Za-z])", " ", text)       # "4L" -> "4 L": a number times a letter
     text = _LATIN_TOKEN.sub(_latin_token, text)
     text = _NUMBER.sub(lambda m: number_to_words(m.group(0)), text)
-    return " ".join(text.split())
+    text = " ".join(text.split())
+    return re.sub(r"\s+([,.;:!?)…])", r"\1", text).replace("( ", "(")

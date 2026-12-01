@@ -69,6 +69,8 @@ KNOWN = {
     "video": "в+идео", "audio": "+аудио", "photo": "ф+ото", "film": "филм", "music": "мь+юзик",
     "sale": "сейл", "black": "блэк", "friday": "фр+айдей", "weekend": "уик+енд", "sorry": "с+орри",
     "please": "плиз", "thanks": "сэнкс", "baby": "б+эйби", "boss": "босс", "fitness": "ф+итнес",
+    # physics in English (school exams)
+    "resolution": "резол+юшн", "vernier": "в+ерньер", "error": "+эррор", "errors": "+эррорс",
     # study: exams, subjects
     "edexcel": "+эдэксэл", "ielts": "айлтс", "toefl": "тойфл", "gcse": "джи си эс и",
     "igcse": "ай джи си эс и", "level": "л+евел", "maths": "мэтс", "math": "мэт",
@@ -156,7 +158,7 @@ def phones_to_russian(phones: list[str], word: str = "") -> str:
             elif base == "EH":
                 letters = "ье" if after_consonant else "е"
             elif base == "ER":
-                letters = "йер"
+                letters = "ьюр" if after_consonant else "юр"        # accuracy, figure
             else:
                 letters = "й" + _plain_vowel(base, stressed, final, False, hint)
         else:
