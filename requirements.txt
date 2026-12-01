@@ -1,8 +1,8 @@
-# Install PyTorch from the CPU index first, then this file, then f5-tts without its
-# training/web-demo dependencies (see Dockerfile / README):
+# Install PyTorch from the CPU index first, then this file, then f5-tts and demucs without
+# their training/web-demo/file-format dependencies (see Dockerfile / README):
 #   pip install torch==2.15.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cpu
 #   pip install -r requirements.txt
-#   pip install --no-deps f5-tts==1.2.0
+#   pip install --no-deps f5-tts==1.2.0 demucs==4.1.0
 # Versions are pinned to the combination the bot was tested with.
 torch==2.15.0
 torchaudio==2.11.0
@@ -24,6 +24,11 @@ transformers==4.57.3
 # Russian stress and the letter "ё"
 ruaccent==1.6.0
 onnxruntime>=1.17
+# what demucs needs for inference (HTDemucs takes the voice out of music)
+julius==0.2.8
+einops>=0.8
+PyYAML>=6
+tqdm>=4.60
 # numbers -> words
 num2words>=0.5.13
 huggingface_hub>=0.34,<1

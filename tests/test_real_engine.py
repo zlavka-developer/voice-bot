@@ -17,7 +17,7 @@ from aiogram.methods import SendDocument
 from bot.__main__ import build_engine
 from bot.audio import probe_duration
 from bot.config import Settings
-from bot.engine import ALIGNER_REPO, TTS_REPO, VOCODER_REPO, WHISPER_REPO
+from bot.engine import ALIGNER_REPO, SEPARATOR_REPO, TTS_REPO, VOCODER_REPO, WHISPER_REPO
 
 from .test_flow import USER_ID, Harness
 
@@ -82,3 +82,34 @@ async def test_clone_and_speak_with_real_model(tmp_path: Path) -> None:
             Path(os.environ["VOICE_BOT_KEEP_RESULT"]).write_bytes(sent.document.data)
     finally:
         await h.engine.close()
+
+
+needs_separator = pytest.mark.skipif(
+    not (MODELS_DIR / SEPARATOR_REPO[2] / "955717e8.safetensors").is_file() or not SPEECH,
+    reason="needs the HTDemucs model and VOICE_BOT_TEST_SPEECH",
+)
+
+
+@needs_separator
+def test_voice_is_taken_out_of_music() -> None:
+    import numpy as np
+    import soundfile as sf
+
+    from bot import separate
+
+    speech, sr = sf.read(SPEECH, dtype="float32", always_2d=True)
+    speech = speech.mean(axis=1)[: 8 * sr]
+    t = np.arange(len(speech)) / sr
+    chord = sum(np.sin(2 * np.pi * f * t) * (1 + 0.5 * np.sin(2 * np.pi * 3 * t)) for f in (196.0, 246.9, 293.7, 392.0))
+    beat = np.random.default_rng(0).normal(0, 1, len(t)) * (np.modf(t * 2)[0] < 0.08)   # a "drum" twice a second
+    music = (chord + 2 * beat).astype(np.float32)
+    music *= float(np.sqrt(np.mean(speech**2)) / np.sqrt(np.mean(music**2))) * 10 ** (-5 / 20)   # 5 dB below the voice
+
+    model = separate.load(MODELS_DIR / SEPARATOR_REPO[2])
+    _, clean_background = separate.isolate_voice(model, speech, sr)
+    assert clean_background < separate.BACKGROUND_WORTH_REMOVING_DB           # a clean recording is left alone
+    voice, background = separate.isolate_voice(model, speech + music, sr)
+    assert background > separate.BACKGROUND_WORTH_REMOVING_DB                 # music is noticed...
+    assert len(voice) == len(speech)
+    left = float(np.dot(voice - speech, music) / np.dot(music, music))        # ...and what is left of it is small
+    assert abs(left) < 0.2, left                                              # at least 14 dB quieter

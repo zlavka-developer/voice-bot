@@ -50,6 +50,7 @@ _whisper: Any = None
 _whisper_dir: str = ""
 _aligner: Any = None
 _aligner_dir: str = ""
+_separator_dir: str = ""
 _accentuator: Any = None
 _threads: int = 0
 _steps: int = 8
@@ -121,10 +122,11 @@ def _weights_file(model_dir: Path) -> Path:
 
 def init(
     model_dir: str, vocos_dir: str, whisper_dir: str, aligner_dir: str, stress_dir: str,
-    threads: int, steps: int, precision: str,
+    threads: int, steps: int, precision: str, separator_dir: str = "",
 ) -> None:
     """Process-pool initializer: load the models once per worker process."""
     global _model, _vocoder, _whisper_dir, _aligner_dir, _accentuator, _threads, _steps, _autocast
+    global _separator_dir
     import sys
     import warnings
 
@@ -145,6 +147,7 @@ def init(
     _steps = steps
     _whisper_dir = whisper_dir
     _aligner_dir = aligner_dir
+    _separator_dir = separator_dir
     _accentuator = Accentuator(Path(stress_dir))
     use_bf16 = precision == "bf16" or (precision == "auto" and cpu_has_bf16())
     _autocast = torch.bfloat16 if use_bf16 else None
@@ -263,6 +266,30 @@ def _align(wav_24k: Any, spoken_text: str) -> list | None:
 # --------------------------------------------------------------------------- cloning
 
 
+def _without_background(wav: Any, sr: int) -> tuple[Any, float | None, bool]:
+    """(the recording, or only the voice from it when there is music or noise behind;
+    level of that background in dB relative to the voice; whether it was removed)."""
+    import gc
+
+    from . import separate
+
+    if not _separator_dir or not (Path(_separator_dir) / separate.WEIGHTS_NAME).is_file():
+        return wav, None, False
+    try:
+        model = separate.load(_separator_dir)
+        voice, background_db = separate.isolate_voice(model, wav, sr)
+    except Exception:  # noqa: BLE001 — cloning works without this step
+        log.exception("Could not separate the voice from the background")
+        return wav, None, False
+    finally:
+        model = None
+        gc.collect()                                           # the separator is needed once per voice
+    cleaned = background_db > separate.BACKGROUND_WORTH_REMOVING_DB
+    log.info("Background is %+.1f dB relative to the voice: %s", background_db,
+             "removed" if cleaned else "recording left as it is")
+    return (voice if cleaned else wav), round(background_db, 1), cleaned
+
+
 def make_voice(sample_wav: str, out_path: str) -> dict:
     """Pick the reference clip from a recording, transcribe it and save the voice."""
     import numpy as np
@@ -277,6 +304,7 @@ def make_voice(sample_wav: str, out_path: str) -> dict:
     if sr != SAMPLE_RATE:
         raise ValueError(f"expected {SAMPLE_RATE} Hz sample, got {sr}")
 
+    wav, background_db, cleaned = _without_background(wav, sr)
     words, language = _transcribe(wav)
     # The reference is processed together with every generated unit, so a compact clip keeps
     # generation fast; 6-10 s is plenty for this model.
@@ -318,6 +346,8 @@ def make_voice(sample_wav: str, out_path: str) -> dict:
         "ref_from": round(t0, 1),
         "language": language,
         "ref_text": text,
+        "cleaned": cleaned,
+        "background_db": background_db,
         "seconds_taken": round(time.time() - started, 1),
     }
     log.info("Voice made: %s", {k: v for k, v in info.items() if k != "ref_text"})

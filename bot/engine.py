@@ -41,7 +41,8 @@ ALIGNER_REPO = (
     ["config.json", "preprocessor_config.json", "pytorch_model.bin", "vocab.json"],
     "wav2vec2-ru",
 )
-MODEL_REPOS = (WHISPER_REPO, VOCODER_REPO, ALIGNER_REPO, TTS_REPO)
+SEPARATOR_REPO = ("adefossez/HTDemucs", ["955717e8.safetensors", "htdemucs.yaml"], "htdemucs")          # MIT
+MODEL_REPOS = (WHISPER_REPO, VOCODER_REPO, ALIGNER_REPO, SEPARATOR_REPO, TTS_REPO)
 OBSOLETE_MODEL_DIRS = ("xtts_v2", "qwen3-tts-0.6b")       # models of the previous engines
 READY_MARKER = ".download-complete"
 
@@ -211,7 +212,7 @@ class VoiceEngine:
                 initargs=(
                     str(self._dir(TTS_REPO)), str(self._dir(VOCODER_REPO)), str(self._dir(WHISPER_REPO)),
                     str(self._dir(ALIGNER_REPO)), str(self.models_dir / "ruaccent"),
-                    self.threads, self.steps, self.precision,
+                    self.threads, self.steps, self.precision, str(self._dir(SEPARATOR_REPO)),
                 ),
             )
         return self._executor

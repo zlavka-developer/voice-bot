@@ -121,6 +121,7 @@ class FakeEngine:
         self.clone_calls: list[tuple[int, bytes]] = []
         self.synth_calls: list[tuple[int, str]] = []
         self.fail_next: Exception | None = None
+        self.music_in_sample = False
 
     def has_voice(self, user_id: int) -> bool:
         return user_id in self.voices
@@ -141,7 +142,8 @@ class FakeEngine:
         data = sample_wav.read_bytes()
         self.clone_calls.append((user_id, data[:4]))
         self.voices[user_id] = len(data)
-        return {"ref_seconds": 8.0, "ref_from": 0.0, "language": "ru", "ref_text": "пример"}
+        return {"ref_seconds": 8.0, "ref_from": 0.0, "language": "ru", "ref_text": "пример",
+                "cleaned": self.music_in_sample, "background_db": -6.0 if self.music_in_sample else -40.0}
 
     async def synthesize(self, user_id: int, text: str, workdir: Path, on_progress: Any = None) -> list[Path]:
         self._maybe_fail()
@@ -412,3 +414,11 @@ def test_file_is_named_after_the_text(text: str, name: str) -> None:
     from bot.handlers import _file_name
 
     assert _file_name(text) == name
+
+
+async def test_user_is_told_when_music_was_removed(h: Harness, engine: FakeEngine, video_with_audio: Path) -> None:
+    await clone(h, video_with_audio)
+    assert "Голос клонирован" in h.tg.last_text() and "отделил" not in h.tg.last_text()
+    engine.music_in_sample = True
+    await clone(h, video_with_audio)
+    assert "Голос клонирован" in h.tg.last_text() and "отделил от них голос" in h.tg.last_text()

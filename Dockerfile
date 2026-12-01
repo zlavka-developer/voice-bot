@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir torch==2.15.0 torchaudio==2.11.0 \
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
-    && pip install --no-cache-dir --no-deps f5-tts==1.2.0
+    && pip install --no-cache-dir --no-deps f5-tts==1.2.0 demucs==4.1.0
 
 COPY bot ./bot
 
