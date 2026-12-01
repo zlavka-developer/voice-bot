@@ -85,7 +85,7 @@ async def test_clone_and_speak_with_real_model(tmp_path: Path) -> None:
 
 
 needs_separator = pytest.mark.skipif(
-    not (MODELS_DIR / SEPARATOR_REPO[2] / "955717e8.safetensors").is_file() or not SPEECH,
+    not (MODELS_DIR / SEPARATOR_REPO[2] / SEPARATOR_REPO[1][0]).is_file() or not SPEECH,
     reason="needs the HTDemucs model and VOICE_BOT_TEST_SPEECH",
 )
 
