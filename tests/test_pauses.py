@@ -269,3 +269,40 @@ def test_dead_silent_edges_get_the_background_of_the_clip() -> None:
     quiet_room = np.concatenate([background[:2400], voice, background[:2400]])
     assert np.array_equal(fill_edges(quiet_room, SR), quiet_room)     # edges that already have the room stay
     assert np.array_equal(fill_edges(np.zeros(0, np.float32), SR), np.zeros(0, np.float32))
+
+
+def _talk(seconds: float, room: np.ndarray, pauses: bool, seed: int = 0) -> np.ndarray:
+    """Speech-like sound over a room background: bursts of a tone, with or without gaps."""
+    n = int(seconds * SR)
+    t = np.arange(n) / SR
+    voiced = (0.3 * np.sin(2 * np.pi * 170 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 4 * t))).astype(np.float32)
+    if pauses:
+        voiced *= (np.modf(t / 1.5)[0] < 0.8)                         # 0.3 s of pause every 1.5 s
+    return voiced + np.resize(room, n)
+
+
+def test_room_is_measured_from_the_pauses_of_the_reference() -> None:
+    from bot.pauses import Room, measure_room, room_tone, speech_level, rms_envelope
+
+    rng = np.random.default_rng(5)
+    quiet_room = rng.normal(0, 0.002, 3 * SR).astype(np.float32)       # about 40 dB below the voice
+    reference = _talk(6.0, quiet_room, pauses=True)
+    room = measure_room(reference, SR)
+    assert isinstance(room, Room) and -46 < room.level_db < -36
+
+    # A sentence without a single pause: its own quietest frames are speech, not the room.
+    sentence = _talk(2.0, quiet_room, pauses=False)
+    level = speech_level(rms_envelope(sentence, SR))
+    with_room = room_tone(sentence, SR, SR // 2, room=room)
+    guessed = room_tone(sentence, SR, SR // 2)
+    in_db = lambda x: 20 * np.log10(float(np.sqrt(np.mean(x**2))) / level)  # noqa: E731
+    assert -46 < in_db(with_room) < -36                                # the pause sounds like the room
+    assert in_db(guessed) <= -29.9                                     # and even a bad guess is capped
+
+    noisy = _talk(6.0, rng.normal(0, 0.05, 3 * SR).astype(np.float32), pauses=True)
+    assert measure_room(noisy, SR).level_db == -30.0                   # a loud background is not reproduced in full
+    assert measure_room(np.zeros(SR, np.float32), SR) is None
+    gated = measure_room(_talk(6.0, np.zeros(SR, np.float32), pauses=True), SR)   # dead-silent pauses
+    assert not room_tone(sentence, SR, 2400, room=gated).any()         # stay dead silent
+    padded = np.concatenate([reference, np.zeros(1200, np.float32)])    # a little padding is not a pause
+    assert abs(measure_room(padded, SR).level_db - room.level_db) < 2

@@ -186,8 +186,7 @@ def quiet_threshold(env: np.ndarray) -> float:
     """Level below which a frame counts as a pause: well under the speech level of this clip."""
     if len(env) == 0:
         return 0.0
-    loud = env[env >= np.percentile(env, 60)]
-    return float(max(0.08 * np.median(loud), 1e-4)) if len(loud) else 1e-4
+    return float(max(0.08 * speech_level(env), 1e-4))
 
 
 def _longest_quiet_run(env: np.ndarray, lo: int, hi: int, thr: float) -> tuple[int, int]:
@@ -204,36 +203,90 @@ def _longest_quiet_run(env: np.ndarray, lo: int, hi: int, thr: float) -> tuple[i
     return best_start, best_len
 
 
-def room_tone(wav: np.ndarray, sr: int, n: int, seed: int = 0) -> np.ndarray:
-    """``n`` samples of the clip's own background sound, to fill a pause.
+ROOM_FFT = 512
+ROOM_LOUDEST_DB = -30.0      # pauses never carry a background louder than this, relative to the speech
+
+
+@dataclass(frozen=True)
+class Room:
+    """The background sound of a voice: its spectrum and its level in dB relative to the speech."""
+
+    psd: np.ndarray
+    level_db: float
+
+
+def speech_level(env: np.ndarray) -> float:
+    """Typical level of the speech in a clip (its louder frames)."""
+    loud = env[env >= np.percentile(env, 60)] if len(env) else env
+    return float(np.median(loud)) if len(loud) else 0.0
+
+
+def _spectrum(pool: np.ndarray) -> np.ndarray:
+    if len(pool) < ROOM_FFT:
+        return np.ones(ROOM_FFT // 2 + 1)
+    frames = np.lib.stride_tricks.sliding_window_view(pool, ROOM_FFT)[:: ROOM_FFT // 2] * np.hanning(ROOM_FFT)
+    return np.mean(np.abs(np.fft.rfft(frames, axis=1)) ** 2, axis=0)
+
+
+def _quiet_pool(wav: np.ndarray, sr: int, env: np.ndarray, limit: float) -> np.ndarray:
+    hop = max(1, int(0.01 * sr))
+    quiet = np.flatnonzero(env <= limit)
+    return np.concatenate([wav[i * hop : i * hop + hop] for i in quiet if i * hop + hop <= len(wav)] or [np.zeros(0)])
+
+
+def measure_room(wav: np.ndarray, sr: int, share: float = 3.0) -> Room | None:
+    """The background of a recording, from its quietest moments (the pauses between phrases).
+
+    Measured once on the reference clip of a voice and used for every pause made with that
+    voice. Measuring it on each generated sentence instead does not work: a sentence without
+    pauses has no quiet moments, its softest consonants pass for the background, and the pause
+    after it gets a hiss only 16-20 dB below the voice.
+    """
+    env = rms_envelope(wav, sr)
+    live = env[env > 1e-4]
+    level = speech_level(env)
+    if len(live) < 50 or level <= 0:
+        return None
+    if len(live) < 0.95 * len(env):                     # the pauses are dead silent (a noise gate): no room at all
+        return Room(np.ones(ROOM_FFT // 2 + 1), -120.0)
+    # A few dead frames are padding, not pauses, and say nothing about the room: they are skipped.
+    pool = _quiet_pool(wav, sr, np.where(env > 1e-4, env, np.inf), float(np.percentile(live, share)))
+    if len(pool) < ROOM_FFT:
+        return None
+    background = float(np.sqrt(np.mean(np.square(pool, dtype=np.float64))))
+    level_db = 20.0 * float(np.log10(max(background, 1e-9) / level))
+    return Room(_spectrum(pool), min(level_db, ROOM_LOUDEST_DB))
+
+
+def room_tone(wav: np.ndarray, sr: int, n: int, seed: int = 0, room: Room | None = None) -> np.ndarray:
+    """``n`` samples of background sound, to fill a pause in ``wav``.
 
     Pure digital silence in the middle of speech that has a faint background (any cloned
     voice carries the room of its reference) is heard as the sound cutting out. Instead,
-    the quiet frames of the clip are measured and noise with the same spectrum and level is
-    generated (5 ms fade in/out, so joining it to speech never clicks).
+    noise with the spectrum and level of the voice's ``room`` is generated (5 ms fade in/out,
+    so joining it to speech never clicks). Without ``room`` the quiet frames of the clip
+    itself are the guide, which is less reliable.
     """
     if n <= 0:
         return np.zeros(0, dtype=np.float32)
-    hop = max(1, int(0.01 * sr))
     env = rms_envelope(wav, sr)
     if len(env) == 0:
         return np.zeros(n, dtype=np.float32)
-    floor = float(np.percentile(env, 10))
-    quiet = np.flatnonzero(env <= max(floor * 1.6, 1e-6))
-    pool = np.concatenate([wav[i * hop : i * hop + hop] for i in quiet if i * hop + hop <= len(wav)] or [np.zeros(0)])
-    level = float(np.sqrt(np.mean(np.square(pool, dtype=np.float64)))) if len(pool) else 0.0
+    loudest = speech_level(env) * 10 ** (ROOM_LOUDEST_DB / 20)
+    if room is not None:
+        psd, level = room.psd, speech_level(env) * 10 ** (room.level_db / 20)
+    else:
+        floor = float(np.percentile(env, 10))
+        pool = _quiet_pool(wav, sr, env, max(floor * 1.6, 1e-6))
+        level = float(np.sqrt(np.mean(np.square(pool, dtype=np.float64)))) if len(pool) else 0.0
+        psd = _spectrum(pool)
+    level = min(level, loudest)
     if level < 1e-5:
         return np.zeros(n, dtype=np.float32)
-    nfft = 512
-    if len(pool) >= nfft:
-        frames = np.lib.stride_tricks.sliding_window_view(pool, nfft)[:: nfft // 2] * np.hanning(nfft)
-        psd = np.mean(np.abs(np.fft.rfft(frames, axis=1)) ** 2, axis=0)
-    else:
-        psd = np.ones(nfft // 2 + 1)
-    kernel = np.roll(np.fft.irfft(np.sqrt(psd), nfft), nfft // 2) * np.hanning(nfft)
+    kernel = np.roll(np.fft.irfft(np.sqrt(psd), ROOM_FFT), ROOM_FFT // 2) * np.hanning(ROOM_FFT)
     rng = np.random.default_rng(seed)
-    white = rng.standard_normal(n + nfft)
-    tone = np.convolve(white, kernel, mode="same")[nfft // 2 : nfft // 2 + n]
+    white = rng.standard_normal(n + ROOM_FFT)
+    tone = np.convolve(white, kernel, mode="same")[ROOM_FFT // 2 : ROOM_FFT // 2 + n]
     tone *= level / max(float(np.sqrt(np.mean(tone**2))), 1e-12)
     fade = min(int(0.005 * sr), n // 2)
     if fade:
@@ -261,7 +314,7 @@ def trim_silence(wav: np.ndarray, sr: int, keep: float = 0.08) -> np.ndarray:
     return wav[start:end]
 
 
-def fill_edges(wav: np.ndarray, sr: int) -> np.ndarray:
+def fill_edges(wav: np.ndarray, sr: int, room: Room | None = None) -> np.ndarray:
     """Put the clip's background sound under the dead-silent margins at its edges.
 
     The model starts and ends a sentence with a few hundredths of a second of digital silence.
@@ -278,7 +331,7 @@ def fill_edges(wav: np.ndarray, sr: int) -> np.ndarray:
     for lo, hi in ((0, head), (tail, len(wav))):
         if hi - lo < int(0.02 * sr):
             continue
-        tone = room_tone(wav, sr, hi - lo, seed=lo)
+        tone = room_tone(wav, sr, hi - lo, seed=lo, room=room)
         level = float(np.sqrt(np.mean(np.square(tone, dtype=np.float64))))
         if float(np.sqrt(np.mean(np.square(wav[lo:hi], dtype=np.float64)))) < 0.5 * level:
             out[lo:hi] += tone
@@ -311,6 +364,7 @@ def enforce_pauses(
     settings: PauseSettings,
     fade: float = 0.012,
     boundary_slack: float = 0.12,
+    room: Room | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Lengthen the pauses after punctuated words to at least the configured duration.
 
@@ -373,7 +427,7 @@ def enforce_pauses(
             if n:
                 left[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)
                 right[:n] *= np.linspace(0.0, 1.0, n, dtype=np.float32)
-        out = np.concatenate([left, room_tone(wav, sr, n_silence, seed=k), right])
+        out = np.concatenate([left, room_tone(wav, sr, n_silence, seed=k, room=room), right])
     stats["added_s"] = round(stats["added_s"], 2)
     return out, stats
 

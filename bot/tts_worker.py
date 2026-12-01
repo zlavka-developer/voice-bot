@@ -360,6 +360,7 @@ def make_voice(sample_wav: str, out_path: str) -> dict:
 def _load_voice(path: str) -> dict:
     import torch
 
+    from .pauses import measure_room
     from .prosody import median_pitch
 
     key = (path, os.path.getmtime(path))
@@ -371,6 +372,7 @@ def _load_voice(path: str) -> dict:
         measured = median_pitch(voice["audio"].numpy(), SAMPLE_RATE)
         voice["_key"] = key
         voice["_ref_pitch"] = measured[0] if measured else None
+        voice["_room"] = measure_room(voice["audio"].numpy(), SAMPLE_RATE)   # the background behind this voice
         _voice_cache[key] = voice
     return _voice_cache[key]
 
@@ -480,6 +482,7 @@ def synthesize_batch(
     from .stress import strip_marks
 
     voice = _load_voice(voice_path)
+    room = voice.get("_room")
     settings = PauseSettings(**pauses) if pauses else None
     kinds = pause_kinds or [""] * len(texts)
     started = time.time()
@@ -531,12 +534,12 @@ def synthesize_batch(
         if settings is not None:
             if best["aligned"]:
                 words = [TimedWord(start, end, word) for word, start, end, _ in best["aligned"]]
-                wav, stats = enforce_pauses(wav, SAMPLE_RATE, plain, words, settings, boundary_slack=0.02)
+                wav, stats = enforce_pauses(wav, SAMPLE_RATE, plain, words, settings, boundary_slack=0.02, room=room)
                 added += stats.get("added_s", 0.0)
-            wav = fill_edges(trim_silence(wav, SAMPLE_RATE), SAMPLE_RATE)
+            wav = fill_edges(trim_silence(wav, SAMPLE_RATE), SAMPLE_RATE, room=room)
             tail = settings.for_kind(kind)
             if tail > 0:
-                wav = np.concatenate([wav, room_tone(wav, SAMPLE_RATE, int(tail * SAMPLE_RATE))])
+                wav = np.concatenate([wav, room_tone(wav, SAMPLE_RATE, int(tail * SAMPLE_RATE), room=room)])
         sf.write(out, wav, SAMPLE_RATE, subtype="PCM_16")
         results.append({"seconds": len(wav) / SAMPLE_RATE, "attempts": best["attempts"],
                         "words": best["heard"]["ratio"], "ok": best["ok"], "pauses": stats,
