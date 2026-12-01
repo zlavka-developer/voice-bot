@@ -67,8 +67,12 @@ class Settings:
     # How much of the uploaded audio is used as the cloning sample.
     max_sample_seconds: int = 60
     min_sample_seconds: int = 5
-    # "audio" = mp3 file with a player, "voice" = Telegram voice message (ogg/opus).
-    send_as: str = "audio"
+    # "file" = mp3 sent as a document, "audio" = mp3 with a player,
+    # "voice" = Telegram voice message (ogg/opus).
+    send_as: str = "file"
+    # Custom (premium) emoji in messages and on buttons; shown when the bot's owner has
+    # Telegram Premium, ordinary emoji otherwise.
+    premium_emoji: bool = True
     speed: float = 1.0
     # Minimum pauses at punctuation, in milliseconds (all three 0 = leave pacing to the model).
     pause_comma_ms: int = 240
@@ -104,9 +108,9 @@ class Settings:
         if not token:
             raise ConfigError("Не задана переменная окружения TELEGRAM_BOT_TOKEN. См. .env.example")
 
-        send_as = os.getenv("SEND_AS", "audio").strip().lower() or "audio"
-        if send_as not in {"audio", "voice"}:
-            raise ConfigError("SEND_AS должно быть 'audio' или 'voice'")
+        send_as = os.getenv("SEND_AS", "").strip().lower() or "file"
+        if send_as not in {"file", "audio", "voice"}:
+            raise ConfigError("SEND_AS должно быть 'file', 'audio' или 'voice'")
 
         settings = cls(
             telegram_token=token,
@@ -117,6 +121,7 @@ class Settings:
             max_sample_seconds=_get_int("MAX_SAMPLE_SECONDS", 60),
             min_sample_seconds=_get_int("MIN_SAMPLE_SECONDS", 5),
             send_as=send_as,
+            premium_emoji=_get_bool("PREMIUM_EMOJI", True),
             speed=_get_float("VOICE_SPEED", 1.0),
             pause_comma_ms=_get_int("PAUSE_COMMA_MS", 240),
             pause_sentence_ms=_get_int("PAUSE_SENTENCE_MS", 500),

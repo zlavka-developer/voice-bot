@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 import pytest
-from aiogram.methods import SendAudio
+from aiogram.methods import SendDocument
 
 from bot.__main__ import build_engine
 from bot.audio import probe_duration
@@ -69,11 +69,11 @@ async def test_clone_and_speak_with_real_model(tmp_path: Path) -> None:
         assert (settings.voices_dir / f"{USER_ID}.f5.pt").is_file()
 
         await h.send_text(TEXT)
-        [audio] = h.tg.of(SendAudio)
+        [sent] = h.tg.of(SendDocument)
         out = tmp_path / "result.mp3"
-        out.write_bytes(audio.audio.data)
+        out.write_bytes(sent.document.data)
         assert 8 < await probe_duration(out) < 45
         if os.getenv("VOICE_BOT_KEEP_RESULT"):
-            Path(os.environ["VOICE_BOT_KEEP_RESULT"]).write_bytes(audio.audio.data)
+            Path(os.environ["VOICE_BOT_KEEP_RESULT"]).write_bytes(sent.document.data)
     finally:
         await h.engine.close()

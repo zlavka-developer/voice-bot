@@ -11,7 +11,9 @@ from typing import Any
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.base import BaseSession
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BotCommand, BotCommandScopeChat
 
 from .access import AccessStore
@@ -19,6 +21,7 @@ from .config import ConfigError, Settings
 from .engine import VoiceEngine, effective_cpus
 from .pauses import PauseSettings
 from .handlers import AccessMiddleware, BotState, create_router
+from .premium import PremiumEmojiGuard, known_ids
 
 log = logging.getLogger("bot")
 
@@ -44,6 +47,26 @@ def build_engine(settings: Settings) -> VoiceEngine:
         speed=settings.speed,
         pauses=pause_settings(settings),
     )
+
+
+def build_bot(settings: Settings, session: BaseSession | None = None) -> Bot:
+    bot = Bot(settings.telegram_token, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    bot.session.middleware(PremiumEmojiGuard(enabled=settings.premium_emoji))
+    return bot
+
+
+async def check_custom_emoji(bot: Bot) -> None:
+    """Log whether Telegram knows the custom emoji used in the texts (a wrong ID shows as its
+    ordinary emoji, which is easy to miss)."""
+    wanted = known_ids()
+    try:
+        found = {s.custom_emoji_id for s in await bot.get_custom_emoji_stickers(custom_emoji_ids=wanted)}
+    except TelegramAPIError as exc:
+        log.warning("Could not check the custom emoji: %s", exc)
+        return
+    missing = [emoji_id for emoji_id in wanted if emoji_id not in found]
+    log.info("Custom emoji: %d of %d found%s", len(wanted) - len(missing), len(wanted),
+             f", unknown IDs: {missing}" if missing else "")
 
 
 def build_dispatcher(settings: Settings, engine: Any) -> Dispatcher:
@@ -111,7 +134,7 @@ async def main() -> None:
     if os.getenv("BENCHMARK_ON_START", "").strip():   # diagnostic: log the generation speed of this server
         benchmark_task = asyncio.create_task(engine.benchmark())
         benchmark_task.add_done_callback(lambda t: t.cancelled() or t.exception())
-    bot = Bot(settings.telegram_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    bot = build_bot(settings)
     dp = build_dispatcher(settings, engine)
 
     commands = [
@@ -129,6 +152,8 @@ async def main() -> None:
             )
         except Exception as exc:  # noqa: BLE001 — e.g. the owner has not opened the bot yet
             log.warning("Could not set the owner menu for %s: %s", admin_id, exc)
+    if settings.premium_emoji:
+        await check_custom_emoji(bot)
     me = await bot.get_me()
     log.info("Bot @%s started (ESpeech-TTS, data in %s, max %d chars)", me.username, settings.data_dir, settings.max_text_chars)
     try:

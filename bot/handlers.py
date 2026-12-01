@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import tempfile
 import time
@@ -17,7 +18,6 @@ from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
     ErrorEvent,
-    InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
     TelegramObject,
@@ -29,6 +29,7 @@ from .access import AccessStore
 from .audio import AudioError, encode_chunks, extract_voice_sample
 from .config import Settings
 from .engine import EngineError, VoiceEngine
+from .premium import plain
 
 log = logging.getLogger(__name__)
 
@@ -85,8 +86,8 @@ class BotState:
 def _request_keyboard(user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[[
-            InlineKeyboardButton(text=texts.ACCESS_ALLOW, callback_data=f"access:allow:{user_id}"),
-            InlineKeyboardButton(text=texts.ACCESS_DENY, callback_data=f"access:deny:{user_id}"),
+            texts.CHECK.button(texts.ACCESS_ALLOW, callback_data=f"access:allow:{user_id}"),
+            texts.CROSS.button(texts.ACCESS_DENY, callback_data=f"access:deny:{user_id}"),
         ]]
     )
 
@@ -138,8 +139,8 @@ class AccessMiddleware(BaseMiddleware):
 def _consent_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=texts.CONSENT_YES, callback_data="consent:yes")],
-            [InlineKeyboardButton(text=texts.CONSENT_NO, callback_data="consent:no")],
+            [texts.CHECK.button(texts.CONSENT_YES, callback_data="consent:yes")],
+            [texts.CROSS.button(texts.CONSENT_NO, callback_data="consent:no")],
         ]
     )
 
@@ -186,6 +187,16 @@ def _audio_title(text: str) -> str:
     return first_line[:60] + ("…" if len(first_line) > 60 else "")
 
 
+def _file_name(text: str, limit: int = 40) -> str:
+    """Name the file after the first words of the text: "Привет Это проверка.mp3"."""
+    stem = ""
+    for word in re.sub(r"[^\w\s-]", "", text).replace("_", " ").split():
+        if stem and len(stem) + 1 + len(word) > limit:
+            break
+        stem = f"{stem} {word}".strip()[:limit]
+    return f"{stem or 'Озвучка'}.mp3"
+
+
 # --------------------------------------------------------------------------- commands
 
 
@@ -220,13 +231,13 @@ async def _tell(bot: Bot, user_id: int, text: str) -> None:
 def _users_view(access: AccessStore) -> tuple[str, InlineKeyboardMarkup | None]:
     text = texts.admin_users(sorted(access.admins | access.owners), access.users, access.pending)
     rows = [
-        [InlineKeyboardButton(text=texts.remove_button(u.get("name", ""), uid), callback_data=f"access:remove:{uid}")]
+        [texts.TRASH.button(texts.remove_button(u.get("name", ""), uid), callback_data=f"access:remove:{uid}")]
         for uid, u in list(access.users.items())[:50]
     ]
     rows += [
         [
-            InlineKeyboardButton(text=f"{texts.ACCESS_ALLOW} {u.get('name') or uid}", callback_data=f"access:allow:{uid}"),
-            InlineKeyboardButton(text=texts.ACCESS_DENY, callback_data=f"access:deny:{uid}"),
+            texts.CHECK.button(f"{texts.ACCESS_ALLOW} {u.get('name') or uid}", callback_data=f"access:allow:{uid}"),
+            texts.CROSS.button(texts.ACCESS_DENY, callback_data=f"access:deny:{uid}"),
         ]
         for uid, u in list(access.pending.items())[:20]
     ]
@@ -351,7 +362,7 @@ async def on_media(message: Message, bot: Bot, settings: Settings, bot_state: Bo
         try:
             duration = await extract_voice_sample(src, sample, settings.max_sample_seconds)
         except AudioError as exc:
-            await _safe_edit(status, f"⚠️ {exc}")
+            await _safe_edit(status, texts.error(exc))
             return
         src.unlink(missing_ok=True)
 
@@ -398,7 +409,7 @@ async def on_consent_yes(
 ) -> None:
     user = callback.from_user
     if user.id in bot_state.busy:
-        await callback.answer(texts.BUSY, show_alert=True)
+        await callback.answer(plain(texts.BUSY), show_alert=True)   # alerts are plain text
         return
 
     pending = bot_state.pop_pending(user.id)
@@ -413,7 +424,7 @@ async def on_consent_yes(
         try:
             info = await engine.clone(user.id, pending.path)
         except EngineError as exc:
-            reply = f"⚠️ {exc}"
+            reply = texts.error(exc)
         else:
             log.info(
                 "Cloned voice for user %s (%.0f s sample, reference: %s s from %s s)",
@@ -494,14 +505,20 @@ async def on_text(
                 data = out.read_bytes()
                 if voice_message:
                     await message.reply_voice(BufferedInputFile(data, filename="voice.ogg"))
-                else:
+                elif settings.send_as == "audio":
                     await message.reply_audio(
                         BufferedInputFile(data, filename="voice.mp3"),
                         title=_audio_title(text),
                         performer="Клон голоса",
                     )
+                else:   # a plain file: easy to save, forward or drop into a video editor
+                    await message.reply_document(
+                        BufferedInputFile(data, filename=_file_name(text)),
+                        caption=texts.RESULT_CAPTION,
+                        disable_content_type_detection=True,   # otherwise Telegram turns mp3 into a player
+                    )
         except (EngineError, AudioError) as exc:
-            await _safe_edit(status, f"⚠️ {exc}")
+            await _safe_edit(status, texts.error(exc))
             return
         await _safe_delete(status)
         log.info("Voiced %d chars for user %s", len(text), user_id)
@@ -520,7 +537,7 @@ async def on_other(message: Message) -> None:
 async def on_error(event: ErrorEvent) -> None:
     exc = event.exception
     if isinstance(exc, (EngineError, AudioError)):
-        reply = f"⚠️ {exc}"
+        reply = texts.error(exc)
     else:
         log.error("Unhandled error", exc_info=exc)
         reply = texts.INTERNAL_ERROR

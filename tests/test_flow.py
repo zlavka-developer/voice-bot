@@ -1,7 +1,7 @@
 """End-to-end tests of the bot logic: real handlers + real ffmpeg, Telegram faked.
 
 The voice engine is replaced by ``FakeEngine`` here so these tests run in seconds;
-``test_real_engine.py`` runs the same flow with the real Qwen3-TTS model.
+``test_real_engine.py`` runs the same flow with the real models.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from typing import Any, AsyncGenerator
 import pytest
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import (
     AnswerCallbackQuery,
     DeleteMessage,
@@ -23,15 +24,17 @@ from aiogram.methods import (
     GetFile,
     SendAudio,
     SendChatAction,
+    SendDocument,
     SendMessage,
     SendVoice,
 )
 from aiogram.types import File, Message, Update
 
-from bot.__main__ import build_dispatcher
+from bot.__main__ import build_bot, build_dispatcher
 from bot.audio import probe_duration
 from bot.config import Settings
 from bot.engine import EngineError
+from bot.premium import plain
 
 USER_ID = 111
 OTHER_USER_ID = 222
@@ -45,10 +48,20 @@ class FakeTelegram(BaseSession):
         super().__init__()
         self.calls: list[Any] = []
         self.files: dict[str, bytes] = {}
+        self.rejects: Any = None  # callable(method) -> error text, to imitate a Telegram refusal
+        self.owner_has_premium = True  # False: custom emoji quietly become ordinary ones
         self._ids = itertools.count(5000)
 
     async def close(self) -> None:
         pass
+
+    def _shown(self, text: str | None, field: str = "text") -> dict[str, Any]:
+        """The text as Telegram returns it: tags become ``custom_emoji`` entities."""
+        if text is None:
+            return {}
+        ids = re.findall(r'<tg-emoji emoji-id="(\d+)">', text) if self.owner_has_premium else []
+        entities = [{"type": "custom_emoji", "offset": i, "length": 2, "custom_emoji_id": e} for i, e in enumerate(ids)]
+        return {field: plain(text), ("entities" if field == "text" else "caption_entities"): entities}
 
     def _message(self, bot: Bot, chat_id: int, **extra: Any) -> Message:
         data = {
@@ -60,13 +73,15 @@ class FakeTelegram(BaseSession):
         return Message.model_validate(data, context={"bot": bot})
 
     async def make_request(self, bot: Bot, method: Any, timeout: int | None = None) -> Any:
+        if self.rejects and (reason := self.rejects(method)):
+            raise TelegramBadRequest(method=method, message=reason)
         self.calls.append(method)
         if isinstance(method, GetFile):
             return File(file_id=method.file_id, file_unique_id="u", file_path=f"files/{method.file_id}")
         if isinstance(method, (SendMessage, EditMessageText)):
-            return self._message(bot, method.chat_id, text=method.text)
-        if isinstance(method, (SendAudio, SendVoice)):
-            return self._message(bot, method.chat_id)
+            return self._message(bot, method.chat_id, **self._shown(method.text))
+        if isinstance(method, (SendDocument, SendAudio, SendVoice)):
+            return self._message(bot, method.chat_id, **self._shown(method.caption, "caption"))
         if isinstance(method, (DeleteMessage, AnswerCallbackQuery, SendChatAction)):
             return True
         raise AssertionError(f"Unexpected Telegram call: {type(method).__name__}")
@@ -82,7 +97,8 @@ class FakeTelegram(BaseSession):
         yield self.files[url.rsplit("/", 1)[-1]]
 
     def texts(self) -> list[str]:
-        return [c.text for c in self.calls if isinstance(c, (SendMessage, EditMessageText))]
+        """Texts as people without Telegram Premium see them (ordinary emoji)."""
+        return [plain(c.text) for c in self.calls if isinstance(c, (SendMessage, EditMessageText))]
 
     def last_text(self) -> str:
         return self.texts()[-1]
@@ -150,7 +166,7 @@ class Harness:
     def __init__(self, settings: Settings, engine: Any) -> None:
         self.tg = FakeTelegram()
         self.engine = engine
-        self.bot = Bot("42:TEST", session=self.tg)
+        self.bot = build_bot(settings, session=self.tg)
         self.dp = build_dispatcher(settings, engine)
         self.update_ids = itertools.count(1)
         self.msg_ids = itertools.count(1)
@@ -258,9 +274,11 @@ async def test_full_flow_video_then_text(h: Harness, engine: FakeEngine, video_w
     text = ("Привет! Это проверка клонированного голоса. " * 90)[:4000]
     await h.send_text(text)
     assert engine.synth_calls == [(USER_ID, text.strip())]
-    [audio] = h.tg.of(SendAudio)
-    assert audio.audio.data[:3] in (b"ID3", b"\xff\xfb", b"\xff\xf3")
-    assert audio.title.startswith("Привет! Это проверка")
+    [sent] = h.tg.of(SendDocument)          # the result comes as a file by default
+    assert sent.document.data[:3] in (b"ID3", b"\xff\xfb", b"\xff\xf3")
+    assert sent.document.filename == "Привет Это проверка клонированного.mp3"
+    assert sent.disable_content_type_detection is True
+    assert "Озвучка готова" in sent.caption
     assert h.tg.of(DeleteMessage)  # progress message removed
 
 
@@ -280,7 +298,7 @@ async def test_output_audio_has_all_chunks(h: Harness, video_with_audio: Path, t
     await clone(h, video_with_audio)
     await h.send_text("Первое предложение. Второе предложение. Третье!")
     out = tmp_path / "got.mp3"
-    out.write_bytes(h.tg.of(SendAudio)[-1].audio.data)
+    out.write_bytes(h.tg.of(SendDocument)[-1].document.data)
     assert 4.0 < await probe_duration(out) < 5.0  # 3 chunks x 1.5 s
 
 
@@ -310,7 +328,7 @@ async def test_cancel_consent_does_not_clone(h: Harness, engine: FakeEngine, vid
 async def test_consent_on_old_message_still_works(h: Harness, engine: FakeEngine, video_with_audio: Path) -> None:
     await h.send_video(video_with_audio)
     await h.press("consent:yes", inaccessible=True)
-    assert h.tg.of(EditMessageText)[-1].text.startswith("✅")
+    assert plain(h.tg.of(EditMessageText)[-1].text).startswith("✅")
     assert engine.clone_calls
 
 
@@ -341,14 +359,14 @@ async def test_engine_error_is_shown(h: Harness, engine: FakeEngine, video_with_
     await h.send_text("Привет")
     assert "аварийно" in h.tg.last_text()
     await h.send_text("Привет")  # the user is not stuck in "busy" afterwards
-    assert h.tg.of(SendAudio)
+    assert h.tg.of(SendDocument)
 
 
 async def test_queue_and_model_loading_are_announced(h: Harness, engine: FakeEngine, video_with_audio: Path) -> None:
     await clone(h, video_with_audio)
     engine.loaded, engine.queue_length = False, 2
     await h.send_text("Привет")
-    status = [t for t in h.tg.texts() if t.startswith("🗣")][-1]
+    status = [t for t in h.tg.texts() if t.startswith("🔊")][-1]
     assert "в очереди: 2" in status and "Загружаю нейросеть" in status
 
 
@@ -368,3 +386,29 @@ async def test_send_as_voice_message(base_settings: Settings, engine: FakeEngine
     await h.send_text("Голосовое сообщение")
     [voice] = h.tg.of(SendVoice)
     assert voice.voice.data[:4] == b"OggS"
+
+
+async def test_send_as_audio_with_player(base_settings: Settings, engine: FakeEngine, video_with_audio: Path) -> None:
+    h = Harness(replace(base_settings, send_as="audio"), engine)
+    await clone(h, video_with_audio)
+    await h.send_text("Привет! Это проверка клонированного голоса.")
+    [audio] = h.tg.of(SendAudio)
+    assert audio.audio.data[:3] in (b"ID3", b"\xff\xfb", b"\xff\xf3")
+    assert audio.title.startswith("Привет! Это проверка")
+    assert not h.tg.of(SendDocument)
+
+
+@pytest.mark.parametrize(
+    ("text", "name"),
+    [
+        ("Привет! Это проверка клонированного голоса.", "Привет Это проверка клонированного.mp3"),
+        ("Старый з+амок, а не зам+ок.", "Старый замок а не замок.mp3"),
+        ("а/б: «тест»\nвторая строка", "аб тест вторая строка.mp3"),
+        ("!!! ...", "Озвучка.mp3"),
+        ("Сверхдлинноесловобезпробеловкотороенепомещаетсявимя", "Сверхдлинноесловобезпробеловкотороенепом.mp3"),
+    ],
+)
+def test_file_is_named_after_the_text(text: str, name: str) -> None:
+    from bot.handlers import _file_name
+
+    assert _file_name(text) == name

@@ -2,21 +2,52 @@
 
 from __future__ import annotations
 
+from .premium import Icon
+
+# Icons of the custom emoji pack "TG iOS & macOS Icons". The second value is the ordinary emoji
+# people see when custom ones are unavailable (the bot's owner has no Telegram Premium).
+ROBOT = Icon("5258093637450866522", "🤖")
+MIC = Icon("5260652149469094137", "🎙")
+CHECK = Icon("5260416304224936047", "✅")
+CROSS = Icon("5260342697075416641", "❌")
+EDIT = Icon("5258331647358540449", "✍️")
+INFO = Icon("5258503720928288433", "ℹ️")
+WARN = Icon("5258474669769497337", "❗️")
+STAR = Icon("5258165702707125574", "⭐️")
+LOCK = Icon("5258476306152038031", "🔒")
+CLOCK = Icon("5258419835922030550", "🕔")
+TIMER = Icon("5258258882022612173", "⏲")
+TRASH = Icon("5258130763148172425", "🗑")
+USERS = Icon("5258513401784573443", "👥")
+NEW_USER = Icon("5258362837411045098", "👤")
+DOWNLOAD = Icon("5258336354642697821", "⬇️")
+FOLDER = Icon("5258389041006518073", "📂")
+BULB = Icon("5258216851472654189", "💡")
+LINES = Icon("5257965174979042426", "📝")
+CYCLE = Icon("5260687119092817530", "🔄")
+BOLT = Icon("5258152182150077732", "⚡️")
+SPEAKER = Icon("5260325873688518261", "🔊")
+
+
+def error(message: object) -> str:
+    return f"{WARN} {message}"
+
 
 def start(max_chars: int, max_sample_seconds: int) -> str:
     return (
-        "👋 <b>Привет! Я клонирую голос и озвучиваю им текст.</b>\n\n"
+        f"{ROBOT} <b>Привет! Я клонирую голос и озвучиваю им текст.</b>\n\n"
         "<b>Как пользоваться:</b>\n"
-        "1️⃣ Пришлите <b>видео</b>, кружочек, голосовое или аудиофайл, где чётко слышно "
+        f"{MIC} <b>Шаг 1.</b> Пришлите <b>видео</b>, кружочек, голосовое или аудиофайл, где чётко слышно "
         "голос одного человека (лучше 30 сек – 2 мин, без музыки и шума).\n"
-        "2️⃣ Подтвердите, что имеете право использовать этот голос.\n"
-        f"3️⃣ Присылайте <b>текст до {max_chars} символов</b> — я пришлю аудио этим голосом.\n\n"
+        f"{CHECK} <b>Шаг 2.</b> Подтвердите, что имеете право использовать этот голос.\n"
+        f"{EDIT} <b>Шаг 3.</b> Присылайте <b>текст до {max_chars} символов</b> — я пришлю "
+        "озвучку этим голосом.\n\n"
         "Голос запоминается: можно присылать сколько угодно текстов подряд. "
         "Новое видео заменит голос.\n\n"
-        "✍️ Пишите по-русски и со знаками препинания — на них я делаю паузы. Ударения и букву «ё» "
+        f"{LINES} Пишите по-русски и со знаками препинания — на них я делаю паузы. Ударения и букву «ё» "
         "расставляю сам. Если слово всё же прозвучало не так, поставьте плюс перед ударной "
         "гласной: <code>з+амок</code> или <code>зам+ок</code>.\n\n"
-        f"ℹ️ Файл — до 20 МБ (ограничение Telegram для ботов); "
+        f"{INFO} Запись — до 20 МБ (ограничение Telegram для ботов); "
         f"используются первые {max_sample_seconds} сек звука.\n"
         "Я сам выберу из записи самый чистый фрагмент речи. Озвучка идёт на сервере бота "
         "без платных сервисов, поэтому длинный текст готовится несколько минут — "
@@ -25,7 +56,7 @@ def start(max_chars: int, max_sample_seconds: int) -> str:
         "/voice — есть ли сохранённый голос\n"
         "/delete — удалить мой голос\n"
         "/help — эта справка\n\n"
-        "⚠️ Клонируйте только <b>свой</b> голос или голос человека, который дал на это согласие. "
+        f"{WARN} Клонируйте только <b>свой</b> голос или голос человека, который дал на это согласие. "
         "Выдавать себя за другого человека, обманывать или мошенничать с помощью "
         "чужого голоса запрещено."
     )
@@ -44,19 +75,20 @@ def _who(user_id: int, name: str = "", username: str = "") -> str:
 
 
 OWNER_HINT = (
-    "\n\n👑 <b>Вы владелец бота.</b> Когда боту напишет новый человек, я пришлю вам заявку "
+    f"\n\n{STAR} <b>Вы владелец бота.</b> Когда боту напишет новый человек, я пришлю вам заявку "
     "с кнопками «Разрешить» / «Отклонить».\n"
     "/users — кто имеет доступ (там же можно убрать человека)."
 )
 ACCESS_REQUESTED = (
-    "⛔️ Этот бот приватный.\n"
+    f"{LOCK} Этот бот приватный.\n"
     "Я отправил владельцу заявку на доступ — напишу вам, как только он ответит."
 )
-ACCESS_PENDING = "⏳ Заявка уже у владельца бота. Я напишу, когда он ответит."
-ACCESS_GRANTED_USER = "✅ Владелец открыл вам доступ! Отправьте /start, чтобы начать."
-ACCESS_REMOVED_USER = "Владелец бота закрыл вам доступ."
-ACCESS_ALLOW = "✅ Разрешить"
-ACCESS_DENY = "🚫 Отклонить"
+ACCESS_PENDING = f"{CLOCK} Заявка уже у владельца бота. Я напишу, когда он ответит."
+ACCESS_GRANTED_USER = f"{CHECK} Владелец открыл вам доступ! Отправьте /start, чтобы начать."
+ACCESS_REMOVED_USER = f"{LOCK} Владелец бота закрыл вам доступ."
+# Button labels: the icon is attached separately (see ``Icon.button``).
+ACCESS_ALLOW = "Разрешить"
+ACCESS_DENY = "Отклонить"
 ADMIN_ONLY = "Эта команда доступна только владельцу бота."
 ADMIN_USAGE_ADD = "Напишите ID после команды, например: <code>/add 123456789</code>"
 ADMIN_USAGE_REMOVE = "Напишите ID после команды, например: <code>/remove 123456789</code>"
@@ -67,11 +99,11 @@ ADMIN_OPEN_BOT = (
 
 
 def admin_request(user_id: int, name: str, username: str) -> str:
-    return f"🙋 Новый человек просит доступ к боту:\n{_who(user_id, name, username)}"
+    return f"{NEW_USER} Новый человек просит доступ к боту:\n{_who(user_id, name, username)}"
 
 
 def admin_granted(user_id: int, name: str = "", username: str = "") -> str:
-    return f"✅ Доступ открыт: {_who(user_id, name, username)}"
+    return f"{CHECK} Доступ открыт: {_who(user_id, name, username)}"
 
 
 def admin_already(user_id: int) -> str:
@@ -79,18 +111,18 @@ def admin_already(user_id: int) -> str:
 
 
 def admin_denied(user_id: int, name: str = "", username: str = "") -> str:
-    return f"🚫 Отклонено: {_who(user_id, name, username)}\nПередумаете — <code>/add {user_id}</code>"
+    return f"{CROSS} Отклонено: {_who(user_id, name, username)}\nПередумаете — <code>/add {user_id}</code>"
 
 
 def admin_removed(user_id: int, existed: bool) -> str:
     if existed:
-        return f"🗑 Доступ закрыт: <code>{user_id}</code>"
+        return f"{TRASH} Доступ закрыт: <code>{user_id}</code>"
     return f"Пользователя <code>{user_id}</code> нет в списке (владельца удалить нельзя)."
 
 
 def admin_users(owners: list[int], users: dict[int, dict], pending: dict[int, dict]) -> str:
-    lines = ["👥 <b>Кто может пользоваться ботом</b>", ""]
-    lines += [f"👑 Владелец: <code>{uid}</code>" for uid in owners]
+    lines = [f"{USERS} <b>Кто может пользоваться ботом</b>", ""]
+    lines += [f"{STAR} Владелец: <code>{uid}</code>" for uid in owners]
     if users:
         lines += ["", "Добавленные:"]
         lines += [f"• {_who(uid, u.get('name', ''), u.get('username', ''))}" for uid, u in users.items()]
@@ -108,29 +140,30 @@ def admin_users(owners: list[int], users: dict[int, dict], pending: dict[int, di
 
 
 def remove_button(name: str, user_id: int) -> str:
-    return f"❌ Убрать {name or user_id}"
+    return f"Убрать {name or user_id}"
 
 
-DOWNLOADING = "📥 Получил файл, извлекаю голос…"
-CANCELLED = "❌ Отменено. Образец удалён."
-SAMPLE_EXPIRED = "⌛️ Образец устарел или бот перезапускался. Пришлите видео/аудио ещё раз."
-BUSY = "⏳ Подождите, я ещё обрабатываю предыдущий запрос."
+DOWNLOADING = f"{DOWNLOAD} Получил файл, извлекаю голос…"
+CANCELLED = f"{CROSS} Отменено. Образец удалён."
+SAMPLE_EXPIRED = f"{TIMER} Образец устарел или бот перезапускался. Пришлите видео/аудио ещё раз."
+BUSY = f"{CLOCK} Подождите, я ещё обрабатываю предыдущий запрос."
 NO_VOICE = (
-    "🎤 Сначала пришлите видео, кружочек, голосовое или аудио с голосом, "
+    f"{MIC} Сначала пришлите видео, кружочек, голосовое или аудио с голосом, "
     "который нужно клонировать."
 )
-UNSUPPORTED = "🤔 Я понимаю видео, кружочки, голосовые, аудиофайлы и текст."
-UNSUPPORTED_DOC = "🤔 Этот файл не похож на видео или аудио. Пришлите видео, аудио или голосовое."
+UNSUPPORTED = f"{INFO} Я понимаю видео, кружочки, голосовые, аудиофайлы и текст."
+UNSUPPORTED_DOC = f"{INFO} Этот файл не похож на видео или аудио. Пришлите видео, аудио или голосовое."
 UNKNOWN_COMMAND = "Не знаю такой команды. /help — справка."
-INTERNAL_ERROR = "💥 Что-то пошло не так. Попробуйте ещё раз."
+INTERNAL_ERROR = f"{WARN} Что-то пошло не так. Попробуйте ещё раз."
 EMPTY_TEXT = "Пришлите непустой текст."
-CONSENT_YES = "✅ Это мой голос / есть согласие"
-CONSENT_NO = "❌ Отмена"
+CONSENT_YES = "Это мой голос / есть согласие"
+CONSENT_NO = "Отмена"
+RESULT_CAPTION = f"{SPEAKER} Озвучка готова"
 
 
 def too_big(size_mb: float) -> str:
     return (
-        f"📦 Файл весит {size_mb:.1f} МБ, а Telegram разрешает ботам скачивать только до 20 МБ.\n"
+        f"{FOLDER} Файл весит {size_mb:.1f} МБ, а Telegram разрешает ботам скачивать только до 20 МБ.\n"
         "Обрежьте или сожмите видео, либо просто запишите голосовое сообщение — "
         "30–60 секунд обычной речи хватит."
     )
@@ -138,7 +171,7 @@ def too_big(size_mb: float) -> str:
 
 def too_short(duration: float, min_seconds: int) -> str:
     return (
-        f"⏱ Звука всего {duration:.0f} сек — этого мало для клонирования "
+        f"{TIMER} Звука всего {duration:.0f} сек — этого мало для клонирования "
         f"(нужно минимум {min_seconds} сек, лучше 30+ сек). Пришлите запись подлиннее."
     )
 
@@ -148,9 +181,9 @@ def confirm_sample(duration: float, trimmed: bool) -> str:
     note = " (взял начало записи)" if trimmed else ""
     hint = ""
     if duration < 20:
-        hint = "\n\n💡 Запись короткая — голос получится, но с 30–60 сек речи сходство будет лучше."
+        hint = f"\n\n{BULB} Запись короткая — голос получится, но с 30–60 сек речи сходство будет лучше."
     return (
-        f"🎧 Образец готов: {seconds} сек{note}.{hint}\n\n"
+        f"{MIC} Образец готов: {seconds} сек{note}.{hint}\n\n"
         "Подтвердите, что это <b>ваш голос</b> или у вас есть <b>согласие</b> человека, "
         "чей это голос, на его клонирование."
     )
@@ -158,26 +191,26 @@ def confirm_sample(duration: float, trimmed: bool) -> str:
 
 def cloned(max_chars: int) -> str:
     return (
-        "✅ <b>Голос клонирован!</b>\n\n"
+        f"{CHECK} <b>Голос клонирован!</b>\n\n"
         f"Теперь присылайте текст до {max_chars} символов — озвучу его этим голосом."
     )
 
 
 def voice_status(has_voice: bool) -> str:
     if has_voice:
-        return "🎙 Голос сохранён. Присылайте текст — или новое видео, чтобы заменить голос."
+        return f"{MIC} Голос сохранён. Присылайте текст — или новое видео, чтобы заменить голос."
     return NO_VOICE
 
 
 def deleted(existed: bool) -> str:
     if existed:
-        return "🗑 Ваш голос удалён."
+        return f"{TRASH} Ваш голос удалён."
     return "У вас нет сохранённого голоса."
 
 
 def text_too_long(length: int, max_chars: int) -> str:
     return (
-        f"✂️ В тексте {length} символов, а максимум — {max_chars}. "
+        f"{LINES} В тексте {length} символов, а максимум — {max_chars}. "
         f"Сократите на {length - max_chars} символов или разбейте на части."
     )
 
@@ -185,15 +218,15 @@ def text_too_long(length: int, max_chars: int) -> str:
 def _wait_note(loaded: bool, queue_length: int) -> str:
     notes = []
     if queue_length > 0:
-        notes.append(f"⏳ Сейчас в очереди: {queue_length}. Дождусь своей очереди.")
+        notes.append(f"{CLOCK} Сейчас в очереди: {queue_length}. Дождусь своей очереди.")
     if not loaded:
-        notes.append("🧠 Загружаю нейросеть — первый запрос после перерыва немного дольше.")
+        notes.append(f"{BOLT} Загружаю нейросеть — первый запрос после перерыва немного дольше.")
     return ("\n\n" + "\n".join(notes)) if notes else ""
 
 
 def cloning(loaded: bool, queue_length: int) -> str:
     return (
-        "🧬 Клонирую голос: ищу в записи самый чистый фрагмент речи… Это займёт до минуты."
+        f"{CYCLE} Клонирую голос: ищу в записи самый чистый фрагмент речи… Это займёт до минуты."
         + _wait_note(loaded, queue_length)
     )
 
@@ -205,10 +238,10 @@ def _eta(seconds: float) -> str:
 
 
 def generating(length: int, seconds: float, loaded: bool, queue_length: int) -> str:
-    return f"🗣 Озвучиваю {length} символов… Примерно {_eta(seconds)}." + _wait_note(loaded, queue_length)
+    return f"{SPEAKER} Озвучиваю {length} символов… Примерно {_eta(seconds)}." + _wait_note(loaded, queue_length)
 
 
 def progress(length: int, done: int, total: int) -> str:
     filled = round(10 * done / total)
     bar = "▓" * filled + "░" * (10 - filled)
-    return f"🗣 Озвучиваю {length} символов…\n{bar} {done}/{total} фрагментов"
+    return f"{SPEAKER} Озвучиваю {length} символов…\n{bar} {done}/{total} фрагментов"
