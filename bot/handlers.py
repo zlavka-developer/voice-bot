@@ -18,13 +18,16 @@ from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
     ErrorEvent,
+    FSInputFile,
+    InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
     TelegramObject,
+    WebAppInfo,
 )
 from aiogram.utils.chat_action import ChatActionSender
 
-from . import texts
+from . import presets, texts
 from .access import AccessStore
 from .audio import AudioError, encode_chunks, extract_voice_sample
 from .config import Settings
@@ -62,6 +65,7 @@ class BotState:
     def __init__(self) -> None:
         self.pending: dict[int, PendingSample] = {}
         self.busy: set[int] = set()
+        self.preview_file_ids: dict[str, str] = {}      # voice sample already uploaded to Telegram
 
     def put_pending(self, user_id: int, sample: PendingSample) -> None:
         now = time.monotonic()
@@ -208,7 +212,81 @@ async def cmd_start(message: Message, settings: Settings, access: AccessStore) -
 
 
 async def cmd_voice(message: Message, engine: VoiceEngine) -> None:
-    await message.answer(texts.voice_status(engine.has_voice(message.from_user.id)))
+    user_id = message.from_user.id
+    preset = engine.selected_preset(user_id)
+    await message.answer(texts.voice_status(engine.has_voice(user_id), preset.name if preset else ""))
+
+
+# --------------------------------------------------------------------------- ready-made voices
+
+
+def _voices_view(engine: VoiceEngine, settings: Settings, user_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
+    voices = presets.catalog()
+    if not voices:
+        return texts.VOICES_NONE, None
+    current = engine.selected_preset(user_id)
+    has_own = engine.has_own_voice(user_id)
+    rows = [
+        [
+            texts.SPEAKER.button(voice.name, callback_data=f"voice:play:{voice.id}"),
+            texts.CHECK.button(texts.VOICES_PICK, callback_data=f"voice:pick:{voice.id}"),
+        ]
+        for voice in voices
+    ]
+    if has_own:
+        rows.append([texts.MIC.button(texts.VOICES_OWN, callback_data="voice:pick:own")])
+    if settings.webapp_url:
+        rows.append([InlineKeyboardButton(text=texts.VOICES_OPEN_APP, web_app=WebAppInfo(url=settings.webapp_url))])
+    text = texts.voices_menu([(v.name, v.about) for v in voices], current.name if current else "", has_own)
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def cmd_voices(message: Message, engine: VoiceEngine, settings: Settings) -> None:
+    text, keyboard = _voices_view(engine, settings, message.from_user.id)
+    await message.answer(text, reply_markup=keyboard)
+
+
+async def on_voice_button(
+    callback: CallbackQuery, bot: Bot, engine: VoiceEngine, settings: Settings, bot_state: BotState
+) -> None:
+    user_id = callback.from_user.id
+    _, action, voice_id = (callback.data or "::").split(":", 2)
+    if action == "play":
+        preset = presets.get(voice_id)
+        await callback.answer()
+        if preset is None or not preset.preview.is_file():
+            return
+        cached = bot_state.preview_file_ids.get(preset.id)
+        sent = await bot.send_audio(
+            user_id,
+            cached or FSInputFile(preset.preview, filename=f"{preset.name}.mp3"),
+            caption=texts.preview_caption(preset.name, preset.about),
+            title=preset.name,
+            performer="Готовый голос",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[texts.CHECK.button(texts.VOICES_PICK, callback_data=f"voice:pick:{preset.id}")]]
+            ),
+        )
+        if sent.audio:
+            bot_state.preview_file_ids[preset.id] = sent.audio.file_id
+        return
+    if action != "pick":
+        await callback.answer()
+        return
+    if voice_id == "own":
+        if not engine.select_own(user_id):
+            await callback.answer(plain(texts.NO_OWN_VOICE), show_alert=True)
+            return
+        reply = texts.OWN_VOICE_SELECTED
+    else:
+        try:
+            preset = engine.select_preset(user_id, voice_id)
+        except EngineError as exc:
+            await callback.answer(str(exc), show_alert=True)
+            return
+        reply = texts.preset_selected(preset.name)
+    await callback.answer()
+    await bot.send_message(user_id, reply)
 
 
 async def cmd_delete(message: Message, engine: VoiceEngine, bot_state: BotState) -> None:
@@ -560,6 +638,8 @@ def create_router() -> Router:
     router.message.register(cmd_start, CommandStart())
     router.message.register(cmd_start, Command("help"))
     router.message.register(cmd_voice, Command("voice"))
+    router.message.register(cmd_voices, Command("voices"))
+    router.callback_query.register(on_voice_button, F.data.startswith("voice:"))
     router.message.register(cmd_delete, Command("delete"))
     router.message.register(cmd_users, Command("users"))
     router.message.register(cmd_add, Command("add"))

@@ -30,6 +30,7 @@ from aiogram.methods import (
 )
 from aiogram.types import File, Message, Update
 
+from bot import presets
 from bot.__main__ import build_bot, build_dispatcher
 from bot.audio import probe_duration
 from bot.config import Settings
@@ -122,15 +123,36 @@ class FakeEngine:
         self.synth_calls: list[tuple[int, str]] = []
         self.fail_next: Exception | None = None
         self.music_in_sample = False
+        self.selected: dict[int, str] = {}  # user id -> ready-made voice
+
+    def has_own_voice(self, user_id: int) -> bool:
+        return user_id in self.voices
+
+    def selected_preset(self, user_id: int) -> Any:
+        return presets.get(self.selected.get(user_id, ""))
+
+    def select_preset(self, user_id: int, preset_id: str) -> Any:
+        preset = presets.get(preset_id)
+        if preset is None:
+            raise EngineError("Такого голоса нет.")
+        self.selected[user_id] = preset.id
+        return preset
+
+    def select_own(self, user_id: int) -> bool:
+        if user_id not in self.voices:
+            return False
+        self.selected.pop(user_id, None)
+        return True
 
     def has_voice(self, user_id: int) -> bool:
-        return user_id in self.voices
+        return user_id in self.voices or user_id in self.selected
 
     def estimate_seconds(self, text: str) -> float:
         return 3.0 + len(text) * 0.06
 
     def delete_voice(self, user_id: int) -> bool:
-        return self.voices.pop(user_id, None) is not None
+        had_choice = self.selected.pop(user_id, None) is not None
+        return self.voices.pop(user_id, None) is not None or had_choice
 
     def _maybe_fail(self) -> None:
         if self.fail_next:
@@ -142,6 +164,7 @@ class FakeEngine:
         data = sample_wav.read_bytes()
         self.clone_calls.append((user_id, data[:4]))
         self.voices[user_id] = len(data)
+        self.selected.pop(user_id, None)
         return {"ref_seconds": 8.0, "ref_from": 0.0, "language": "ru", "ref_text": "пример",
                 "cleaned": self.music_in_sample, "background_db": -6.0 if self.music_in_sample else -40.0}
 
@@ -256,7 +279,7 @@ async def test_start_explains_usage(h: Harness) -> None:
 
 async def test_text_before_voice_asks_for_sample(h: Harness, engine: FakeEngine) -> None:
     await h.send_text("Привет")
-    assert "Сначала пришлите видео" in h.tg.last_text()
+    assert "Сначала выберите готовый голос" in h.tg.last_text()
     assert engine.synth_calls == []
 
 
@@ -375,11 +398,11 @@ async def test_queue_and_model_loading_are_announced(h: Harness, engine: FakeEng
 async def test_delete_command(h: Harness, video_with_audio: Path) -> None:
     await clone(h, video_with_audio)
     await h.send_text("/voice")
-    assert "Голос сохранён" in h.tg.last_text()
+    assert "голосом, который вы клонировали" in h.tg.last_text()
     await h.send_text("/delete")
     assert "удалён" in h.tg.last_text()
     await h.send_text("Привет")
-    assert "Сначала пришлите видео" in h.tg.last_text()
+    assert "Сначала выберите готовый голос" in h.tg.last_text()
 
 
 async def test_send_as_voice_message(base_settings: Settings, engine: FakeEngine, video_with_audio: Path) -> None:

@@ -14,8 +14,9 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand, BotCommandScopeChat
+from aiogram.types import BotCommand, BotCommandScopeChat, MenuButtonWebApp, WebAppInfo
 
+from . import texts, webapp
 from .access import AccessStore
 from .config import ConfigError, Settings
 from .engine import VoiceEngine, effective_cpus
@@ -139,7 +140,8 @@ async def main() -> None:
 
     commands = [
         BotCommand(command="start", description="Как пользоваться"),
-        BotCommand(command="voice", description="Есть ли сохранённый голос"),
+        BotCommand(command="voices", description="Готовые голоса: послушать и выбрать"),
+        BotCommand(command="voice", description="Каким голосом я говорю"),
         BotCommand(command="delete", description="Удалить мой голос"),
     ]
     await bot.set_my_commands(commands)
@@ -154,11 +156,24 @@ async def main() -> None:
             log.warning("Could not set the owner menu for %s: %s", admin_id, exc)
     if settings.premium_emoji:
         await check_custom_emoji(bot)
+    # The mini app: a page with the ready-made voices, opened from the chat menu or /voices.
+    web_runner = await webapp.start(webapp.create_app(bot, engine, access, settings.telegram_token), settings.port)
+    if settings.webapp_url:
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(text=texts.MENU_BUTTON, web_app=WebAppInfo(url=settings.webapp_url))
+            )
+            log.info("Mini app: %s", settings.webapp_url)
+        except Exception as exc:  # noqa: BLE001 — the bot works without the menu button
+            log.warning("Could not set the menu button: %s", exc)
+    else:
+        log.info("Mini app has no public address (WEBAPP_URL): voices are chosen in the chat only")
     me = await bot.get_me()
     log.info("Bot @%s started (ESpeech-TTS, data in %s, max %d chars)", me.username, settings.data_dir, settings.max_text_chars)
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        await web_runner.cleanup()
         await engine.close()
         await bot.session.close()
 

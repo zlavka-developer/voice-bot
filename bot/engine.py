@@ -1,6 +1,8 @@
 """Voice cloning engine: ESpeech-TTS (F5-TTS, Russian, stress-aware) in a worker process.
 
 * Voices are stored on disk: ``<voices_dir>/<telegram user id>.f5.pt`` (reference clip + text).
+  Instead of a voice of their own a user may pick one of the ready-made voices (``presets``);
+  the choice is kept in ``<voices_dir>/selected.json``.
 * The models are downloaded from Hugging Face on first start into ``models_dir``.
 * All jobs go through one worker process, one at a time (CPU-bound anyway); a text is split
   into sentence-sized units that are generated one after another.
@@ -11,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import multiprocessing
@@ -27,7 +30,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from . import tts_worker
+from . import presets, tts_worker
+from .normalize import normalize
 from .pauses import PauseSettings, split_units
 
 log = logging.getLogger(__name__)
@@ -70,14 +74,19 @@ def effective_cpus() -> int:
     return max(1, cpus)
 
 
-# Characters per generated unit: the model was trained on clips up to ~30 s including the
-# reference, so a unit must stay well under 20 s of speech.
+# Characters of speech per generated unit: the model was trained on clips up to ~30 s including
+# the reference, so a unit must stay well under 20 s of speech.
 UNIT_CHAR_LIMIT = 200
+
+
+def spoken_length(text: str) -> int:
+    """Length of the text as it will be said: numbers, units and symbols spelled out."""
+    return len(normalize(text))
 
 
 def split_text(text: str) -> list[str]:
     """Texts of the units ``text`` is generated in (see ``pauses.split_units``)."""
-    return [u.text for u in split_units(text, UNIT_CHAR_LIMIT)]
+    return [u.text for u in split_units(text, UNIT_CHAR_LIMIT, measure=spoken_length)]
 
 
 class VoiceEngine:
@@ -115,6 +124,7 @@ class VoiceEngine:
         self._prepare_task: asyncio.Task[None] | None = None
         self._idle_task: asyncio.Task[None] | None = None
         self.voices_dir.mkdir(parents=True, exist_ok=True)
+        self._selected: dict[int, str] = self._read_selection()   # user id -> ready-made voice id
 
     def _dir(self, repo: tuple) -> Path:
         return self.models_dir / repo[2]
@@ -260,23 +270,78 @@ class VoiceEngine:
 
     # ------------------------------------------------------------------ voices
 
-    def _voice_path(self, user_id: int) -> Path:
+    def _own_path(self, user_id: int) -> Path:
         return self.voices_dir / f"{user_id}.f5.pt"
 
+    def _selection_file(self) -> Path:
+        return self.voices_dir / "selected.json"
+
+    def _read_selection(self) -> dict[int, str]:
+        try:
+            raw = json.loads(self._selection_file().read_text(encoding="utf-8"))
+            return {int(uid): str(voice) for uid, voice in raw.items()}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def _save_selection(self) -> None:
+        tmp = self._selection_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps({str(uid): voice for uid, voice in self._selected.items()}), encoding="utf-8")
+        os.replace(tmp, self._selection_file())
+
+    def has_own_voice(self, user_id: int) -> bool:
+        """Has the user cloned a voice of their own?"""
+        return self._own_path(user_id).is_file()
+
+    def selected_preset(self, user_id: int) -> presets.Preset | None:
+        """The ready-made voice the user speaks with, or None (their own voice, or no voice yet)."""
+        return presets.get(self._selected.get(user_id, ""))
+
+    def select_preset(self, user_id: int, preset_id: str) -> presets.Preset:
+        preset = presets.get(preset_id)
+        if preset is None:
+            raise EngineError("Такого голоса нет. Откройте список голосов ещё раз.")
+        self._selected[user_id] = preset.id
+        self._save_selection()
+        return preset
+
+    def select_own(self, user_id: int) -> bool:
+        """Go back from a ready-made voice to the user's own. False if they have none."""
+        if not self.has_own_voice(user_id):
+            return False
+        if self._selected.pop(user_id, None) is not None:
+            self._save_selection()
+        return True
+
+    def _voice_path(self, user_id: int) -> Path | None:
+        """The file the worker speaks from: a ready-made voice if one is chosen, else the clone."""
+        preset = self.selected_preset(user_id)
+        if preset is not None:
+            return preset.wav
+        own = self._own_path(user_id)
+        return own if own.is_file() else None
+
     def has_voice(self, user_id: int) -> bool:
-        return self._voice_path(user_id).is_file()
+        return self._voice_path(user_id) is not None
 
     def delete_voice(self, user_id: int) -> bool:
-        path = self._voice_path(user_id)
+        """Forget the user's own voice and their choice of a ready-made one."""
+        existed = self._selected.pop(user_id, None) is not None
+        if existed:
+            self._save_selection()
+        path = self._own_path(user_id)
         if path.is_file():
             path.unlink()
-            return True
-        return False
+            existed = True
+        return existed
 
     async def clone(self, user_id: int, sample_wav: Path) -> dict:
-        """Clone the voice in ``sample_wav`` (mono 24 kHz WAV). Returns info about the reference."""
+        """Clone the voice in ``sample_wav`` (mono 24 kHz WAV). Returns info about the reference.
+        The new voice becomes the one in use."""
         async with self._job():
-            return await self._call(tts_worker.make_voice, str(sample_wav), str(self._voice_path(user_id)))
+            info = await self._call(tts_worker.make_voice, str(sample_wav), str(self._own_path(user_id)))
+        if self._selected.pop(user_id, None) is not None:
+            self._save_selection()
+        return info
 
     async def benchmark(self) -> None:
         """Diagnostic (BENCHMARK_ON_START): log the generation speed on this server."""
@@ -299,10 +364,10 @@ class VoiceEngine:
     ) -> list[Path]:
         """Speak ``text`` with the user's voice. Returns WAV unit files in order."""
         voice = self._voice_path(user_id)
-        if not voice.is_file():
-            raise EngineError("Голос не найден — пришлите видео или аудио ещё раз.")
+        if voice is None:
+            raise EngineError("Голос не найден — пришлите видео или аудио ещё раз либо выберите готовый голос: /voices")
         async with self._job():
-            units = split_units(text, UNIT_CHAR_LIMIT)
+            units = split_units(text, UNIT_CHAR_LIMIT, measure=spoken_length)
             texts = [u.text for u in units]
             kinds = [u.pause_kind for u in units]
             pauses = vars(self.pauses) if self.pauses else None

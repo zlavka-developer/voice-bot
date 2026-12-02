@@ -54,6 +54,17 @@ def _get_ids(name: str) -> frozenset[int]:
     return frozenset(ids)
 
 
+def _webapp_url() -> str:
+    """WEBAPP_URL, or the public domain Railway gave the service."""
+    url = os.getenv("WEBAPP_URL", "").strip()
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    if not url and domain:
+        url = f"https://{domain}"
+    if url and not url.startswith("https://"):
+        raise ConfigError("WEBAPP_URL должен начинаться с https:// (Telegram открывает мини-приложения только по https)")
+    return url.rstrip("/")
+
+
 @dataclass(frozen=True)
 class Settings:
     telegram_token: str
@@ -92,6 +103,11 @@ class Settings:
     idle_unload_minutes: int = 10
     # Telegram Bot API lets bots download files up to 20 MB.
     max_download_bytes: int = 20 * 1024 * 1024
+    # Public https address of the mini app (the page with the ready-made voices). Empty = the
+    # voices are chosen with buttons in the chat only.
+    webapp_url: str = ""
+    # Port of the small web server that serves the mini app.
+    port: int = 8080
 
     @property
     def voices_dir(self) -> Path:
@@ -131,6 +147,8 @@ class Settings:
             threads=_get_int("TORCH_THREADS", 0),
             batch_size=_get_int("TTS_BATCH_SIZE", 2),
             idle_unload_minutes=_get_int("IDLE_UNLOAD_MINUTES", 10),
+            webapp_url=_webapp_url(),
+            port=_get_int("PORT", 8080),
         )
         if settings.max_text_chars < 1:
             raise ConfigError("MAX_TEXT_CHARS должно быть больше 0")

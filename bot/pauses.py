@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -95,12 +96,15 @@ _SENTENCE_SPLIT = re.compile(r"(?<=[.!?…])[\"'»”)\]]*\s+")
 _CLAUSE_SPLIT = re.compile(r"(?<=[,;:])\s+|\s+(?=[—–]\s)")
 
 
-def _pack(pieces: list[str], limit: int) -> list[str]:
+Measure = Callable[[str], int]
+
+
+def _pack(pieces: list[str], limit: int, measure: Measure = len) -> list[str]:
     chunks: list[str] = []
     current = ""
     for piece in pieces:
         candidate = f"{current} {piece}" if current else piece
-        if len(candidate) <= limit:
+        if measure(candidate) <= limit:
             current = candidate
         else:
             if current:
@@ -111,28 +115,44 @@ def _pack(pieces: list[str], limit: int) -> list[str]:
     return chunks
 
 
-def _split_long(sentence: str, limit: int) -> list[str]:
-    if len(sentence) <= limit:
+def _split_long(sentence: str, limit: int, measure: Measure = len) -> list[str]:
+    if measure(sentence) <= limit:
         return [sentence]
     parts: list[str] = []
     for clause in _CLAUSE_SPLIT.split(sentence):
-        if len(clause) <= limit:
+        if measure(clause) <= limit:
             parts.append(clause)
             continue
         words: list[str] = []
         for word in clause.split():
             words += [word[i : i + limit] for i in range(0, len(word), limit)]  # absurdly long "words"
-        parts += _pack(words, limit)
-    return _pack(parts, limit)
+        parts += _pack(words, limit, measure)
+    return _pack(parts, limit, measure)
 
 
-def split_units(text: str, limit: int = 200, merge_below: int = 12) -> list[Unit]:
+def split_in_two(text: str, min_words: int = 3) -> tuple[str, str] | None:
+    """Cut a sentence at the punctuation mark nearest its middle: (first part, second part), or
+    None when there is no mark with at least ``min_words`` words on both sides."""
+    clauses = [c for c in _CLAUSE_SPLIT.split(text.strip()) if c.strip()]
+    best: tuple[int, str, str] | None = None
+    for k in range(1, len(clauses)):
+        first, second = " ".join(clauses[:k]), " ".join(clauses[k:])
+        if len(first.split()) < min_words or len(second.split()) < min_words:
+            continue
+        balance = abs(len(first) - len(second))
+        if best is None or balance < best[0]:
+            best = (balance, first, second)
+    return (best[1], best[2]) if best else None
+
+
+def split_units(text: str, limit: int = 200, merge_below: int = 12, measure: Measure = len) -> list[Unit]:
     """Split text into units to generate one by one, each with the pause that must follow it.
 
     A unit is one sentence: the voice model is at its most reliable on single sentences
     (several short sentences in one go made it swallow words in tests). Only a tiny sentence
     ("Да.", "Привет!") is joined to its neighbour; sentences longer than ``limit`` are cut at
-    commas.
+    commas. ``measure`` says how long a piece of text is; the engine passes the length of the
+    text as it will be said ("±0,05 см" is 8 characters and 44 letters of speech).
     """
     units: list[Unit] = []
     paragraphs = [p for p in re.split(r"\s*\n+\s*", text.strip()) if p.strip()]
@@ -141,7 +161,7 @@ def split_units(text: str, limit: int = 200, merge_below: int = 12) -> list[Unit
         merged: list[str] = []
         carry = ""                                   # a tiny sentence waiting to join the next one
         for sentence in sentences:
-            if carry and len(carry) + 1 + len(sentence) <= limit:
+            if carry and measure(f"{carry} {sentence}") <= limit:
                 sentence, carry = f"{carry} {sentence}", ""
             elif carry:
                 merged.append(carry)
@@ -151,12 +171,12 @@ def split_units(text: str, limit: int = 200, merge_below: int = 12) -> list[Unit
             else:
                 merged.append(sentence)
         if carry:                                    # a tiny last sentence joins the previous one
-            if merged and len(merged[-1]) + 1 + len(carry) <= limit:
+            if merged and measure(f"{merged[-1]} {carry}") <= limit:
                 merged[-1] = f"{merged[-1]} {carry}"
             else:
                 merged.append(carry)
         for s_index, sentence in enumerate(merged):
-            pieces = _split_long(sentence, limit)
+            pieces = _split_long(sentence, limit, measure)
             for k, piece in enumerate(pieces):
                 if k < len(pieces) - 1:
                     kind = _kind_of_tail(piece) or "comma"

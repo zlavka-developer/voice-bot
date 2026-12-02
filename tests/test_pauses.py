@@ -306,3 +306,28 @@ def test_room_is_measured_from_the_pauses_of_the_reference() -> None:
     assert not room_tone(sentence, SR, 2400, room=gated).any()         # stay dead silent
     padded = np.concatenate([reference, np.zeros(1200, np.float32)])    # a little padding is not a pause
     assert abs(measure_room(padded, SR).level_db - room.level_db) < 2
+
+
+def test_units_are_cut_by_what_will_be_said() -> None:
+    from bot.normalize import normalize
+
+    said = lambda s: len(normalize(s))  # noqa: E731
+    text = "Пружина: длина до — 25,0 см, после — 31,2 см, каждая ±0,05 см, а груз 1,25 кг, 2,50 кг и 3,75 кг."
+    assert len(text) < 110 and said(text) > 200                      # short to read, long to say
+    assert [u.text for u in split_units(text, limit=200)] == [text]   # by letters it would be one unit
+    units = split_units(text, limit=200, measure=said)
+    assert len(units) >= 2 and " ".join(u.text for u in units) == text
+    assert all(said(u.text) <= 200 for u in units)
+    assert units[0].pause_kind == "comma" and units[-1].pause_kind == ""
+
+
+def test_sentence_is_cut_in_two_at_the_middle_mark() -> None:
+    from bot.pauses import split_in_two
+
+    assert split_in_two("Если складываешь или вычитаешь, абсолютные погрешности складываются: ноль целых пять сотых.") == (
+        "Если складываешь или вычитаешь,", "абсолютные погрешности складываются: ноль целых пять сотых.")
+    assert split_in_two("Раз два три — четыре пять шесть.") == ("Раз два три", "— четыре пять шесть.")
+    assert split_in_two("Старинный замок стоит на горе.") is None                 # no mark inside
+    assert split_in_two("Да, это так и есть на самом деле.") is None             # a part would be one word
+    first, second = split_in_two("Он закр+ыл з+амок, а не зам+ок на дв+ери.")        # stress marks stay in place
+    assert (first, second) == ("Он закр+ыл з+амок,", "а не зам+ок на дв+ери.")

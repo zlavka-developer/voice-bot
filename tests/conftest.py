@@ -51,3 +51,28 @@ def tts_wav(media_dir: Path) -> Path:
     out = media_dir / "chunk.wav"
     _ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000", "-t", "1.5", "-c:a", "pcm_s16le", str(out))
     return out
+
+
+@pytest.fixture
+def voice_catalog(tmp_path: Path, tts_wav: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Two made-up ready-made voices in a temporary folder (instead of the ones shipped with the bot)."""
+    import json
+    import shutil
+
+    from bot import presets
+
+    folder = tmp_path / "presets"
+    folder.mkdir()
+    voices = [
+        {"id": "maxim", "name": "Максим", "about": "низкий и спокойный", "text": "Первый образец.", "pitch_samples": [100.0, 102.0, 98.0]},
+        {"id": "artem", "name": "Артём", "about": "мягкий и тёплый", "text": "Второй образец."},
+        {"id": "ghost", "name": "Призрак", "about": "без файла", "text": "Нет записи."},
+    ]
+    (folder / "voices.json").write_text(json.dumps(voices, ensure_ascii=False), encoding="utf-8")
+    for voice in voices[:2]:
+        shutil.copy(tts_wav, folder / f"{voice['id']}.wav")
+        (folder / f"{voice['id']}.mp3").write_bytes(b"ID3 fake sample of " + voice["id"].encode())
+    monkeypatch.setattr(presets, "DIR", folder)
+    presets.catalog.cache_clear()
+    yield folder
+    presets.catalog.cache_clear()

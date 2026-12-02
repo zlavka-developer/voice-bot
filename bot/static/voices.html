@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Голоса</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #ffffff);
+    --card: var(--tg-theme-secondary-bg-color, #f1f3f5);
+    --text: var(--tg-theme-text-color, #111418);
+    --hint: var(--tg-theme-hint-color, #7d8791);
+    --accent: var(--tg-theme-button-color, #2481cc);
+    --on-accent: var(--tg-theme-button-text-color, #ffffff);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  main { padding: 16px 16px calc(24px + env(safe-area-inset-bottom)); max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 4px 0 4px; }
+  p.lead { margin: 0 0 16px; color: var(--hint); font-size: 14px; }
+  .voice { display: flex; align-items: center; gap: 12px; background: var(--card); border-radius: 16px;
+    padding: 12px; margin-bottom: 10px; border: 2px solid transparent; transition: border-color .15s; }
+  .voice.selected { border-color: var(--accent); }
+  .play { flex: 0 0 48px; height: 48px; border-radius: 50%; border: 0; background: var(--accent); color: var(--on-accent);
+    display: grid; place-items: center; cursor: pointer; position: relative; }
+  .play svg { width: 20px; height: 20px; fill: currentColor; }
+  .play .ring { position: absolute; inset: -3px; border-radius: 50%; pointer-events: none;
+    background: conic-gradient(var(--accent) calc(var(--p, 0) * 1%), transparent 0); opacity: .35; }
+  .info { flex: 1 1 auto; min-width: 0; }
+  .name { font-weight: 600; }
+  .about { color: var(--hint); font-size: 13px; }
+  .pick { flex: 0 0 auto; border: 0; border-radius: 12px; padding: 10px 14px; font: inherit; font-weight: 600;
+    background: var(--accent); color: var(--on-accent); cursor: pointer; }
+  .voice.selected .pick { background: transparent; color: var(--accent); }
+  .pick:disabled { opacity: .6; }
+  .note { color: var(--hint); font-size: 13px; margin-top: 14px; text-align: center; }
+  .error { color: #d14343; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Выберите голос</h1>
+  <p class="lead">Нажмите ▶, чтобы послушать. Выбранным голосом бот озвучит текст, который вы пришлёте в чат.</p>
+  <div id="list"></div>
+  <p class="note" id="note"></p>
+</main>
+<script>
+const tg = window.Telegram ? window.Telegram.WebApp : null;
+if (tg) { tg.ready(); tg.expand(); }
+const initData = tg ? tg.initData : "";
+const list = document.getElementById("list");
+const note = document.getElementById("note");
+const audio = new Audio();
+let playing = null, selected = null;
+
+const ICON_PLAY = '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
+const ICON_STOP = '<svg viewBox="0 0 24 24"><path d="M7 7h10v10H7z"/></svg>';
+
+function card(voice) {
+  const el = document.createElement("div");
+  el.className = "voice"; el.dataset.id = voice.id;
+  const play = document.createElement("button");
+  play.className = "play"; play.setAttribute("aria-label", "Послушать: " + voice.name);
+  play.innerHTML = '<span class="ring"></span>' + ICON_PLAY;
+  const info = document.createElement("div"); info.className = "info";
+  const name = document.createElement("div"); name.className = "name"; name.textContent = voice.name;
+  const about = document.createElement("div"); about.className = "about"; about.textContent = voice.about;
+  info.append(name, about);
+  const pick = document.createElement("button"); pick.className = "pick"; pick.textContent = "Выбрать";
+  el.append(play, info, pick);
+  if (voice.preview) play.addEventListener("click", () => toggle(el, voice.preview)); else play.style.visibility = "hidden";
+  pick.addEventListener("click", () => choose(voice.id, pick));
+  return el;
+}
+
+function setIcon(el, on) {
+  el.querySelector(".play").innerHTML = '<span class="ring"></span>' + (on ? ICON_STOP : ICON_PLAY);
+  if (!on) el.querySelector(".play").style.removeProperty("--p");
+}
+
+function toggle(el, src) {
+  if (playing === el) { audio.pause(); setIcon(el, false); playing = null; return; }
+  if (playing) setIcon(playing, false);
+  playing = el; setIcon(el, true);
+  audio.src = src; audio.currentTime = 0;
+  audio.play().catch(() => { setIcon(el, false); playing = null; });
+}
+audio.addEventListener("ended", () => { if (playing) { setIcon(playing, false); playing = null; } });
+audio.addEventListener("timeupdate", () => {
+  if (playing && audio.duration) playing.querySelector(".play").style.setProperty("--p", 100 * audio.currentTime / audio.duration);
+});
+
+function mark() {
+  document.querySelectorAll(".voice").forEach(el => {
+    const on = el.dataset.id === selected;
+    el.classList.toggle("selected", on);
+    el.querySelector(".pick").textContent = on ? "Выбран ✓" : "Выбрать";
+  });
+}
+
+async function post(path, body) {
+  const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(Object.assign({ initData }, body)) });
+  if (!response.ok) throw new Error(response.status);
+  return response.json();
+}
+
+async function choose(id, button) {
+  button.disabled = true; note.textContent = ""; note.className = "note";
+  try {
+    const state = await post("api/select", { voice: id });
+    selected = state.selected; mark();
+    if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
+    audio.pause();
+    note.textContent = "Готово. Возвращайтесь в чат и присылайте текст.";
+    if (tg) setTimeout(() => tg.close(), 700);
+  } catch (error) {
+    note.className = "note error";
+    note.textContent = String(error.message) === "401" ? "Откройте эту страницу кнопкой в боте."
+      : String(error.message) === "403" ? "У вас пока нет доступа к боту." : "Не получилось выбрать голос. Попробуйте ещё раз.";
+  } finally { button.disabled = false; }
+}
+
+async function load() {
+  try {
+    const voices = await (await fetch("api/voices")).json();
+    let state = { selected: null, has_own: false };
+    try { state = await post("api/state", {}); } catch (error) { /* opened outside Telegram: listen only */ }
+    list.textContent = "";
+    voices.forEach(v => list.append(card(v)));
+    if (state.has_own) list.append(card({ id: "own", name: "Мой голос", about: "Тот, что вы клонировали из своей записи", preview: "" }));
+    selected = state.selected; mark();
+  } catch (error) {
+    note.className = "note error"; note.textContent = "Не удалось загрузить голоса. Закройте и откройте страницу ещё раз.";
+  }
+}
+load();
+</script>
+</body>
+</html>
