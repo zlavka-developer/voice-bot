@@ -72,7 +72,7 @@ class Settings:
     allowed_user_ids: frozenset[int] = field(default_factory=frozenset)
     # Who may let other people in from inside Telegram (default: everyone in allowed_user_ids).
     admin_user_ids: frozenset[int] = field(default_factory=frozenset)
-    max_text_chars: int = 4000
+    max_text_chars: int = 0             # 0 = no limit
     # Where cloned voices and the downloaded model are stored (mount a volume here).
     data_dir: Path = Path("data")
     # How much of the uploaded audio is used as the cloning sample.
@@ -132,7 +132,7 @@ class Settings:
             telegram_token=token,
             allowed_user_ids=_get_ids("ALLOWED_USER_IDS"),
             admin_user_ids=_get_ids("ADMIN_USER_IDS"),
-            max_text_chars=_get_int("MAX_TEXT_CHARS", 4000),
+            max_text_chars=_get_int("MAX_TEXT_CHARS", 0),
             data_dir=Path(os.getenv("DATA_DIR", "").strip() or "data"),
             max_sample_seconds=_get_int("MAX_SAMPLE_SECONDS", 60),
             min_sample_seconds=_get_int("MIN_SAMPLE_SECONDS", 5),
@@ -150,8 +150,8 @@ class Settings:
             webapp_url=_webapp_url(),
             port=_get_int("PORT", 8080),
         )
-        if settings.max_text_chars < 1:
-            raise ConfigError("MAX_TEXT_CHARS должно быть больше 0")
+        if settings.max_text_chars < 0:
+            raise ConfigError("MAX_TEXT_CHARS не может быть отрицательным (0 — без ограничения)")
         if not 4 <= settings.steps <= 64:
             raise ConfigError("TTS_STEPS должно быть от 4 до 64")
         if settings.precision not in {"auto", "bf16", "fp32"}:

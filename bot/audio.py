@@ -68,7 +68,9 @@ async def extract_voice_sample(src: Path, dst: Path, max_seconds: int) -> float:
     return await probe_duration(dst)
 
 
-async def encode_chunks(chunks: list[Path], out: Path, voice_message: bool, speed: float = 1.0) -> None:
+async def encode_chunks(
+    chunks: list[Path], out: Path, voice_message: bool, speed: float = 1.0, mp3_bitrate: str = "128k"
+) -> None:
     """Join WAV chunks and encode them as mp3 (audio) or OGG/Opus (Telegram voice message).
 
     ``speed`` changes the tempo without changing the pitch (1.0 = as generated)."""
@@ -79,7 +81,7 @@ async def encode_chunks(chunks: list[Path], out: Path, voice_message: bool, spee
     codec = (
         ["-c:a", "libopus", "-b:a", "64k", "-ar", "48000", "-f", "ogg"]
         if voice_message
-        else ["-c:a", "libmp3lame", "-b:a", "128k", "-f", "mp3"]
+        else ["-c:a", "libmp3lame", "-b:a", mp3_bitrate, "-f", "mp3"]
     )
     code, _, err = await _run(
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",

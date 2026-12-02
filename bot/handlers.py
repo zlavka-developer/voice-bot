@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import io
 import logging
 import re
 import shutil
@@ -27,7 +29,7 @@ from aiogram.types import (
 )
 from aiogram.utils.chat_action import ChatActionSender
 
-from . import presets, texts
+from . import longtext, presets, texts
 from .access import AccessStore
 from .audio import AudioError, encode_chunks, extract_voice_sample
 from .config import Settings
@@ -38,6 +40,14 @@ log = logging.getLogger(__name__)
 
 PENDING_TTL_SECONDS = 30 * 60
 PROGRESS_EDIT_INTERVAL = 4.0  # seconds between progress message edits
+JOIN_WINDOW = 3.0             # seconds to wait for the next piece of a text that Telegram has cut
+# A very long text is voiced and sent in parts: a bot may not send a file over 50 MB, and this
+# much text is about half an hour of speech (some 30 MB of mp3).
+PART_CHARS = 25_000
+MAX_TEXT_FILE_BYTES = 5 * 1024 * 1024
+UPLOAD_TIMEOUT = 600          # seconds Telegram is given to take a large file
+MAX_UPLOAD_BYTES = 48 * 1024 * 1024    # a bot may send files up to 50 MB
+STOP = "stop"                 # callback data of the button under the progress message
 MEDIA_EXTENSIONS = {
     ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp",
     ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".flac", ".wma", ".amr",
@@ -66,6 +76,16 @@ class BotState:
         self.pending: dict[int, PendingSample] = {}
         self.busy: set[int] = set()
         self.preview_file_ids: dict[str, str] = {}      # voice sample already uploaded to Telegram
+        self.incoming: dict[int, list[Message]] = {}    # pieces of a long text that are still arriving
+        self.timers: dict[int, asyncio.Task[None]] = {}  # ...and the wait for the next piece
+        self.stopping: set[int] = set()                 # users who pressed "stop" on their voiceover
+        self.tasks: set[asyncio.Task[Any]] = set()      # keeps background tasks from being collected
+
+    def spawn(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
 
     def put_pending(self, user_id: int, sample: PendingSample) -> None:
         now = time.monotonic()
@@ -191,14 +211,15 @@ def _audio_title(text: str) -> str:
     return first_line[:60] + ("…" if len(first_line) > 60 else "")
 
 
-def _file_name(text: str, limit: int = 40) -> str:
+def _file_name(text: str, limit: int = 40, part: int = 1, parts: int = 1) -> str:
     """Name the file after the first words of the text: "Привет Это проверка.mp3"."""
     stem = ""
-    for word in re.sub(r"[^\w\s-]", "", text).replace("_", " ").split():
+    for word in re.sub(r"[^\w\s-]", "", text[:400]).replace("_", " ").split():
         if stem and len(stem) + 1 + len(word) > limit:
             break
         stem = f"{stem} {word}".strip()[:limit]
-    return f"{stem or 'Озвучка'}.mp3"
+    which = f", часть {part} из {parts}" if parts > 1 else ""
+    return f"{stem or 'Озвучка'}{which}.mp3"
 
 
 # --------------------------------------------------------------------------- commands
@@ -523,25 +544,52 @@ async def on_unknown_command(message: Message) -> None:
     await message.answer(texts.UNKNOWN_COMMAND)
 
 
-class _Progress:
-    """Edits the status message with "3/12" style progress, at most every few seconds."""
+class Stopped(Exception):
+    """The user pressed "stop" under the progress message."""
 
-    def __init__(self, status: Message, length: int):
+
+def _stop_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[texts.CROSS.button(texts.STOP_BUTTON, callback_data=STOP)]])
+
+
+class _Progress:
+    """Edits the status message with "3/12" style progress, at most every few seconds, and
+    stops the voiceover between two fragments when the user has asked to."""
+
+    def __init__(self, status: Message, length: int, state: BotState, user_id: int, part: int = 1, parts: int = 1):
         self.status = status
         self.length = length
+        self.state, self.user_id = state, user_id
+        self.part, self.parts = part, parts
         self.last_edit = 0.0
         self.last_text = ""
 
     async def __call__(self, done: int, total: int) -> None:
+        if done < total and self.user_id in self.state.stopping:
+            raise Stopped
         now = time.monotonic()
         if total <= 1 or done == total or now - self.last_edit < PROGRESS_EDIT_INTERVAL:
             return
-        text = texts.progress(self.length, done, total)
+        text = texts.progress(self.length, done, total, self.part, self.parts)
         if text == self.last_text:
             return
         self.last_edit, self.last_text = now, text
         try:
-            await self.status.edit_text(text)
+            await self.status.edit_text(text, reply_markup=_stop_keyboard())
+        except TelegramBadRequest:
+            pass
+
+
+async def on_stop_button(callback: CallbackQuery, bot_state: BotState) -> None:
+    user_id = callback.from_user.id
+    if user_id not in bot_state.busy:
+        await callback.answer(texts.NOTHING_TO_STOP)
+        return
+    bot_state.stopping.add(user_id)
+    await callback.answer(texts.STOPPING_ALERT)
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(texts.STOPPING)
         except TelegramBadRequest:
             pass
 
@@ -554,11 +602,78 @@ async def on_text(
     bot_state: BotState,
 ) -> None:
     user_id = message.from_user.id
-    text = message.text.strip()
+    pieces = bot_state.incoming.get(user_id)
+    if pieces is None and not longtext.may_continue(message.text):
+        await _voice_text(message, message.text.strip(), bot, settings, engine, bot_state)
+        return
+    # Telegram cuts a text over 4096 characters into several messages. Collect them and voice
+    # the whole text once no more pieces arrive.
+    if pieces is None:
+        pieces = bot_state.incoming[user_id] = []
+    pieces.append(message)
+    timer = bot_state.timers.pop(user_id, None)
+    if timer:
+        timer.cancel()
+    bot_state.timers[user_id] = bot_state.spawn(_voice_collected(user_id, bot, settings, engine, bot_state))
+
+
+async def _voice_collected(
+    user_id: int, bot: Bot, settings: Settings, engine: VoiceEngine, bot_state: BotState
+) -> None:
+    await asyncio.sleep(JOIN_WINDOW)
+    bot_state.timers.pop(user_id, None)         # from here on a new piece starts a new text
+    pieces = sorted(bot_state.incoming.pop(user_id, []), key=lambda m: m.message_id)
+    if not pieces:
+        return
+    text = longtext.join_pieces([m.text for m in pieces])
+    if len(pieces) > 1:
+        log.info("Joined %d messages from user %s into one text of %d chars", len(pieces), user_id, len(text))
+    try:
+        await _voice_text(pieces[0], text, bot, settings, engine, bot_state)
+    except Exception:  # noqa: BLE001 — a background task has no error handler of its own
+        log.exception("Voicing a long text failed")
+        try:
+            await pieces[0].answer(texts.INTERNAL_ERROR)
+        except TelegramAPIError:
+            pass
+
+
+async def _send_result(
+    bot: Bot, message: Message, out: Path, text: str, settings: Settings, part: int, parts: int
+) -> None:
+    data = out.read_bytes()
+    if settings.send_as == "voice":
+        method: Any = message.reply_voice(BufferedInputFile(data, filename="voice.ogg"))
+    elif settings.send_as == "audio":
+        method = message.reply_audio(
+            BufferedInputFile(data, filename="voice.mp3"),
+            title=_audio_title(text) + (f" ({part}/{parts})" if parts > 1 else ""),
+            performer="Клон голоса",
+        )
+    else:   # a plain file: easy to save, forward or drop into a video editor
+        method = message.reply_document(
+            BufferedInputFile(data, filename=_file_name(text, part=part, parts=parts)),
+            caption=texts.result_caption(part, parts),
+            disable_content_type_detection=True,   # otherwise Telegram turns mp3 into a player
+        )
+    await bot(method, request_timeout=UPLOAD_TIMEOUT)      # half an hour of speech is a 30 MB upload
+
+
+async def _voice_text(
+    message: Message,
+    text: str,
+    bot: Bot,
+    settings: Settings,
+    engine: VoiceEngine,
+    bot_state: BotState,
+) -> None:
+    """Voice ``text`` and send the result in reply to ``message``: one file, or several for a
+    very long text, each as soon as it is ready."""
+    user_id = message.from_user.id
     if not text:
         await message.answer(texts.EMPTY_TEXT)
         return
-    if len(text) > settings.max_text_chars:
+    if settings.max_text_chars and len(text) > settings.max_text_chars:
         await message.answer(texts.text_too_long(len(text), settings.max_text_chars))
         return
     if not engine.has_voice(user_id):
@@ -569,41 +684,79 @@ async def on_text(
         return
 
     bot_state.busy.add(user_id)
-    workdir = Path(tempfile.mkdtemp(prefix=f"voicebot-tts-{user_id}-"))
+    bot_state.stopping.discard(user_id)
+    parts = longtext.split_parts(text, PART_CHARS)
+    sent = 0
     try:
         status = await message.reply(
-            texts.generating(len(text), engine.estimate_seconds(text), engine.loaded, engine.queue_length)
+            texts.generating(len(text), engine.estimate_seconds(text), engine.loaded, engine.queue_length, len(parts)),
+            reply_markup=_stop_keyboard(),
         )
         voice_message = settings.send_as == "voice"
         action = "record_voice" if voice_message else "upload_document"
         try:
             async with ChatActionSender(bot=bot, chat_id=message.chat.id, action=action, interval=4.5):
-                chunks = await engine.synthesize(user_id, text, workdir, _Progress(status, len(text)))
-                out = workdir / ("result.ogg" if voice_message else "result.mp3")
-                await encode_chunks(chunks, out, voice_message)
-                data = out.read_bytes()
-                if voice_message:
-                    await message.reply_voice(BufferedInputFile(data, filename="voice.ogg"))
-                elif settings.send_as == "audio":
-                    await message.reply_audio(
-                        BufferedInputFile(data, filename="voice.mp3"),
-                        title=_audio_title(text),
-                        performer="Клон голоса",
-                    )
-                else:   # a plain file: easy to save, forward or drop into a video editor
-                    await message.reply_document(
-                        BufferedInputFile(data, filename=_file_name(text)),
-                        caption=texts.RESULT_CAPTION,
-                        disable_content_type_detection=True,   # otherwise Telegram turns mp3 into a player
-                    )
+                for number, part in enumerate(parts, 1):
+                    workdir = Path(tempfile.mkdtemp(prefix=f"voicebot-tts-{user_id}-"))
+                    try:
+                        progress = _Progress(status, len(text), bot_state, user_id, number, len(parts))
+                        chunks = await engine.synthesize(user_id, part, workdir, progress)
+                        out = workdir / ("result.ogg" if voice_message else "result.mp3")
+                        await encode_chunks(chunks, out, voice_message)
+                        if out.stat().st_size > MAX_UPLOAD_BYTES and not voice_message:
+                            # A text full of pauses can run longer than expected: half the
+                            # bitrate is still fine for speech and fits into what a bot may send.
+                            await encode_chunks(chunks, out, voice_message, mp3_bitrate="64k")
+                        await _send_result(bot, message, out, text, settings, number, len(parts))
+                        sent += 1
+                    finally:
+                        shutil.rmtree(workdir, ignore_errors=True)
+        except Stopped:
+            await _safe_edit(status, texts.stopped(sent, len(parts)))
+            log.info("User %s stopped the voiceover after %d of %d part(s)", user_id, sent, len(parts))
+            return
         except (EngineError, AudioError) as exc:
-            await _safe_edit(status, texts.error(exc))
+            await _safe_edit(status, texts.error(exc) + texts.sent_so_far(sent, len(parts)))
             return
         await _safe_delete(status)
-        log.info("Voiced %d chars for user %s", len(text), user_id)
+        log.info("Voiced %d chars for user %s in %d part(s)", len(text), user_id, len(parts))
     finally:
         bot_state.busy.discard(user_id)
-        shutil.rmtree(workdir, ignore_errors=True)
+        bot_state.stopping.discard(user_id)
+
+
+def _is_text_file(message: Message) -> bool:
+    document = message.document
+    if document is None:
+        return False
+    return Path(document.file_name or "").suffix.lower() == ".txt" or (document.mime_type or "").lower() == "text/plain"
+
+
+def _decode(data: bytes) -> str:
+    """Text of a .txt file: UTF-8 as phones and Macs save it, or what Windows Notepad writes."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1251", errors="replace")
+
+
+async def on_text_file(
+    message: Message, bot: Bot, settings: Settings, engine: VoiceEngine, bot_state: BotState
+) -> None:
+    """A .txt file is a text to voice: the way to send one of any length in a single message."""
+    document = message.document
+    if document.file_size and document.file_size > MAX_TEXT_FILE_BYTES:
+        await message.answer(texts.too_big_text_file(document.file_size / 1024 / 1024, MAX_TEXT_FILE_BYTES // 2**20))
+        return
+    buffer = io.BytesIO()
+    await bot.download(document.file_id, destination=buffer, timeout=180)
+    text = _decode(buffer.getvalue()).strip()
+    if not text:
+        await message.answer(texts.TEXT_FILE_EMPTY)
+        return
+    await _voice_text(message, text, bot, settings, engine, bot_state)
 
 
 async def on_other(message: Message) -> None:
@@ -645,7 +798,9 @@ def create_router() -> Router:
     router.message.register(cmd_add, Command("add"))
     router.message.register(cmd_remove, Command("remove"))
     router.callback_query.register(on_access_button, F.data.startswith("access:"))
+    router.message.register(on_text_file, F.func(_is_text_file))
     router.message.register(on_media, F.video | F.video_note | F.voice | F.audio | F.document)
+    router.callback_query.register(on_stop_button, F.data == STOP)
     router.callback_query.register(on_consent_no, F.data == "consent:no")
     router.callback_query.register(on_consent_yes, F.data == "consent:yes")
     router.message.register(on_unknown_command, F.text.startswith("/"))

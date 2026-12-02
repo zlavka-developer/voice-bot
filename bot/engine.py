@@ -49,12 +49,29 @@ SEPARATOR_REPO = ("adefossez/HTDemucs-ft", ["04573f0d.safetensors"], "htdemucs-f
 MODEL_REPOS = (WHISPER_REPO, VOCODER_REPO, ALIGNER_REPO, SEPARATOR_REPO, TTS_REPO)
 OBSOLETE_MODEL_DIRS = ("xtts_v2", "qwen3-tts-0.6b", "htdemucs")   # models no longer used
 READY_MARKER = ".download-complete"
+WORKER_MEMORY_SHARE = 0.9      # of the container's memory the worker may hold before it is restarted
 
 ProgressCallback = Callable[[int, int], Awaitable[None]]
 
 
 class EngineError(Exception):
     """Error with a message that can be shown to the user as-is."""
+
+
+class WorkerCrashed(EngineError):
+    """The process with the models died (in practice: the server ran out of memory)."""
+
+
+def memory_limit_mb() -> int:
+    """Memory the container may use, or 0 when there is no limit."""
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            value = Path(path).read_text().strip()
+        except OSError:
+            continue
+        if value.isdigit() and int(value) < 2**50:
+            return int(value) // 2**20
+    return 0
 
 
 def effective_cpus() -> int:
@@ -112,6 +129,10 @@ class VoiceEngine:
         self.precision = precision
         self.speed = speed
         self.pauses = pauses        # None = leave pacing entirely to the model
+        # Over hours of work the worker's memory creeps up. Before it reaches the container's
+        # limit (where the whole bot would be killed) the worker is restarted between two
+        # batches; the models load again in seconds.
+        self.worker_memory_limit_mb = int(memory_limit_mb() * WORKER_MEMORY_SHARE)
 
         # Measured generation speed (seconds per character), refined after every request and
         # used only for the "about N minutes" estimate.
@@ -233,6 +254,27 @@ class VoiceEngine:
             self._executor.shutdown(wait=False, cancel_futures=True)
             self._executor = None
 
+    async def _restart_worker(self) -> None:
+        """Stop the worker and wait until it is gone: two copies of the models do not fit in
+        memory. The next call starts a new one."""
+        executor, self._executor = self._executor, None
+        if executor is not None:
+            await asyncio.to_thread(executor.shutdown, True)
+
+    async def _batch(self, *args: Any) -> None:
+        """One batch of units. A long text is hours of work, so a worker that died is started
+        again once, and one that has grown close to the memory limit is restarted in time."""
+        try:
+            await self._call(tts_worker.synthesize_batch, *args)
+        except WorkerCrashed:
+            log.warning("Saying the batch again with a new worker")
+            await self._call(tts_worker.synthesize_batch, *args)
+        if self.worker_memory_limit_mb > 0:
+            used = await self._call(tts_worker.memory_mb)
+            if used > self.worker_memory_limit_mb:
+                log.info("Worker holds %d MB (limit %d MB) — restarting it", used, self.worker_memory_limit_mb)
+                await self._restart_worker()
+
     async def _idle_watchdog(self) -> None:
         while True:
             await asyncio.sleep(30)
@@ -248,7 +290,7 @@ class VoiceEngine:
         except BrokenProcessPool as exc:
             log.error("TTS worker crashed (out of memory?)")
             self._executor = None
-            raise EngineError(
+            raise WorkerCrashed(
                 "Нейросеть аварийно завершилась (скорее всего, серверу не хватило памяти — нужно 7+ ГБ RAM)."
             ) from exc
         except tts_worker.VoiceError as exc:
@@ -377,8 +419,7 @@ class VoiceEngine:
                 if on_progress:
                     await on_progress(start, len(units))
                 stop = start + self.batch_size
-                await self._call(
-                    tts_worker.synthesize_batch,
+                await self._batch(
                     str(voice),
                     texts[start:stop],
                     [str(f) for f in files[start:stop]],

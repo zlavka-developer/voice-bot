@@ -6,6 +6,7 @@ The voice engine is replaced by ``FakeEngine`` here so these tests run in second
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import re
 import shutil
@@ -200,6 +201,12 @@ class Harness:
         update = Update.model_validate({"update_id": next(self.update_ids), **payload}, context={"bot": self.bot})
         await self.dp.feed_update(self.bot, update)
 
+    async def settle(self) -> None:
+        """Wait for what the bot does in the background (a long text is voiced after a short wait
+        for its next piece)."""
+        while tasks := list(self.dp["bot_state"].tasks):
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def _msg(self, user_id: int, **content: Any) -> dict[str, Any]:
         return {
             "message_id": next(self.msg_ids),
@@ -209,11 +216,20 @@ class Harness:
             **content,
         }
 
-    async def send_text(self, text: str, user_id: int = USER_ID) -> None:
+    async def send_text(self, text: str, user_id: int = USER_ID, wait: bool = True) -> None:
         msg = self._msg(user_id, text=text)
         if text.startswith("/"):
             msg["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
         await self.feed({"message": msg})
+        if wait:
+            await self.settle()
+
+    async def send_text_file(self, data: bytes, name: str = "text.txt", user_id: int = USER_ID) -> None:
+        file_id = f"doc{next(self.msg_ids)}"
+        self.tg.files[file_id] = data
+        document = {"file_id": file_id, "file_unique_id": file_id, "file_name": name,
+                    "mime_type": "text/plain", "file_size": len(data)}
+        await self.feed({"message": self._msg(user_id, document=document)})
 
     async def send_video(self, path: Path, user_id: int = USER_ID, file_size: int | None = None) -> None:
         file_id = f"vid{next(self.msg_ids)}"
@@ -247,6 +263,14 @@ class Harness:
         )
 
 
+@pytest.fixture(autouse=True)
+def no_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bot waits three seconds for the next piece of a long text; the tests do not."""
+    import bot.handlers
+
+    monkeypatch.setattr(bot.handlers, "JOIN_WINDOW", 0.02)
+
+
 @pytest.fixture
 def base_settings(tmp_path: Path) -> Settings:
     return Settings(telegram_token="42:TEST", data_dir=tmp_path / "data")
@@ -272,7 +296,7 @@ async def clone(h: Harness, video: Path, user_id: int = USER_ID) -> None:
 
 async def test_start_explains_usage(h: Harness) -> None:
     await h.send_text("/start")
-    assert "4000" in h.tg.last_text()
+    assert "текст любой длины" in h.tg.last_text()
     assert "видео" in h.tg.last_text()
     assert "ElevenLabs" not in h.tg.last_text()
 
@@ -327,11 +351,162 @@ async def test_output_audio_has_all_chunks(h: Harness, video_with_audio: Path, t
     assert 4.0 < await probe_duration(out) < 5.0  # 3 chunks x 1.5 s
 
 
-async def test_text_over_limit_is_rejected(h: Harness, engine: FakeEngine, video_with_audio: Path) -> None:
+async def test_text_over_limit_is_rejected_when_a_limit_is_set(
+    base_settings: Settings, engine: FakeEngine, video_with_audio: Path
+) -> None:
+    h = Harness(replace(base_settings, max_text_chars=4000), engine)
+    await h.send_text("/start")
+    assert "текст до 4000 символов" in h.tg.last_text()
     await clone(h, video_with_audio)
     await h.send_text("а" * 4001)
     assert "4001 символов" in h.tg.last_text()
     assert engine.synth_calls == []
+
+
+# --------------------------------------------------------------------------- texts of any length
+
+SENTENCE = "Это предложение нужно только для того, чтобы текст получился длинным. "
+
+
+def long_text(chars: int) -> str:
+    return (SENTENCE * (chars // len(SENTENCE) + 1))[:chars].rsplit(" ", 1)[0] + " конец."
+
+
+def as_telegram_cuts(text: str) -> list[str]:
+    """The messages a phone app turns a long text into: cut at the last space before 4096
+    characters, spaces at the cut trimmed."""
+    pieces = []
+    while len(text) > 4096:
+        cut = text.rfind(" ", 0, 4096)
+        pieces.append(text[:cut])
+        text = text[cut:].strip()
+    return pieces + [text]
+
+
+async def test_text_cut_by_telegram_is_voiced_as_one(h: Harness, engine: FakeEngine, video_with_audio: Path) -> None:
+    await clone(h, video_with_audio)
+    text = long_text(10_000)
+    pieces = as_telegram_cuts(text)
+    assert len(pieces) == 3 and all(len(p) <= 4096 for p in pieces)
+    for piece in pieces:
+        await h.send_text(piece, wait=False)          # they arrive one right after another
+    assert engine.synth_calls == []                   # nothing starts until the last piece is in
+    await h.settle()
+    assert engine.synth_calls == [(USER_ID, text)]    # one text, exactly as it was written
+    [sent] = h.tg.of(SendDocument)                    # ...and one file
+    assert "Озвучка готова" in sent.caption and "часть" not in sent.caption
+    assert not [t for t in h.tg.texts() if "Подождите" in t]      # the later pieces were not turned away
+    assert f"Озвучиваю {len(text)} символов" in " ".join(h.tg.texts())
+
+
+async def test_pieces_are_joined_in_the_order_they_were_sent(
+    h: Harness, engine: FakeEngine, video_with_audio: Path
+) -> None:
+    await clone(h, video_with_audio)
+    a, b = "Первая часть. " + "а" * 2100, "Вторая часть. " + "б" * 2100
+    first, second = h._msg(USER_ID, text=a), h._msg(USER_ID, text=b)
+    await h.feed({"message": second})                 # the bot got to the second message first
+    await h.feed({"message": first})
+    await h.settle()
+    assert engine.synth_calls == [(USER_ID, f"{a} {b}")]
+
+
+async def test_short_message_right_after_a_long_one_is_its_end(
+    h: Harness, engine: FakeEngine, video_with_audio: Path
+) -> None:
+    await clone(h, video_with_audio)
+    head = long_text(3000)
+    await h.send_text(head, wait=False)
+    await h.send_text("И ещё одно предложение.", wait=False)
+    await h.settle()
+    assert engine.synth_calls == [(USER_ID, head + " И ещё одно предложение.")]
+    await h.send_text("А это уже новый текст.")       # later on, a short text is voiced on its own
+    assert engine.synth_calls[-1] == (USER_ID, "А это уже новый текст.")
+
+
+async def test_very_long_text_comes_in_several_files(
+    h: Harness, engine: FakeEngine, video_with_audio: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bot.handlers
+
+    monkeypatch.setattr(bot.handlers, "PART_CHARS", 300)
+    await clone(h, video_with_audio)
+    text = long_text(800)
+    await h.send_text(text)
+    voiced = [t for _, t in engine.synth_calls]
+    assert len(voiced) == 3 and " ".join(voiced) == text          # nothing lost, nothing said twice
+    assert all(part.endswith(".") for part in voiced)             # cut at sentence ends
+    files = h.tg.of(SendDocument)
+    assert [f.caption.rsplit(": ", 1)[-1] for f in files] == ["часть 1 из 3", "часть 2 из 3", "часть 3 из 3"]
+    assert files[1].document.filename.endswith(", часть 2 из 3.mp3")
+    assert "Пришлю 3 файлами" in " ".join(h.tg.texts())
+
+
+async def test_stop_button_ends_a_long_voiceover(
+    h: Harness, engine: FakeEngine, video_with_audio: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bot.handlers
+
+    monkeypatch.setattr(bot.handlers, "PART_CHARS", 300)
+    await clone(h, video_with_audio)
+    status = [m for m in h.tg.of(SendMessage)]
+    pressed = False
+
+    original = engine.synthesize
+
+    async def synthesize(user_id: int, text: str, workdir: Path, on_progress: Any = None) -> list[Path]:
+        nonlocal pressed
+        if len(engine.synth_calls) == 1 and not pressed:          # the first part is done: press "stop"
+            pressed = True
+            await h.press("stop")
+        return await original(user_id, text, workdir, on_progress)
+
+    monkeypatch.setattr(engine, "synthesize", synthesize)
+    await h.send_text(long_text(800))
+    assert len(engine.synth_calls) == 2                           # stopped at the start of the second part:
+    assert len(h.tg.of(SendDocument)) == 1                        # the first one was delivered, no more
+    assert "Остановил озвучку" in h.tg.last_text() and "1 из 3" in h.tg.last_text()
+    button = [m for m in h.tg.of(SendMessage) if m not in status and m.reply_markup][0].reply_markup.inline_keyboard[0][0]
+    assert (button.text, button.callback_data) == ("Остановить", "stop")
+    await h.send_text("Привет.")                                  # the bot is free again
+    assert len(h.tg.of(SendDocument)) == 2
+
+
+async def test_stop_with_nothing_running_says_so(h: Harness) -> None:
+    await h.press("stop")
+    assert h.tg.of(AnswerCallbackQuery)[-1].text == "Сейчас ничего не озвучивается"
+
+
+async def test_failure_in_a_later_part_keeps_the_parts_already_sent(
+    h: Harness, engine: FakeEngine, video_with_audio: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bot.handlers
+
+    monkeypatch.setattr(bot.handlers, "PART_CHARS", 300)
+    await clone(h, video_with_audio)
+    original = engine.synthesize
+
+    async def synthesize(user_id: int, text: str, workdir: Path, on_progress: Any = None) -> list[Path]:
+        if len(engine.synth_calls) == 2:
+            raise EngineError("Нейросеть аварийно завершилась.")
+        return await original(user_id, text, workdir, on_progress)
+
+    monkeypatch.setattr(engine, "synthesize", synthesize)
+    await h.send_text(long_text(800))
+    assert len(h.tg.of(SendDocument)) == 2
+    assert "аварийно" in h.tg.last_text() and "2 из 3" in h.tg.last_text()
+
+
+async def test_text_file_is_voiced(h: Harness, engine: FakeEngine, video_with_audio: Path) -> None:
+    await clone(h, video_with_audio)
+    text = long_text(6000)
+    await h.send_text_file(text.encode("utf-8"))
+    assert engine.synth_calls == [(USER_ID, text)]
+    assert len(h.tg.of(SendDocument)) == 1
+    await h.send_text_file("Привет из Блокнота.".encode("cp1251"), name="note.TXT")
+    assert engine.synth_calls[-1] == (USER_ID, "Привет из Блокнота.")
+    await h.send_text_file(b"  \n ")
+    assert "нет текста" in h.tg.last_text()
 
 
 async def test_new_video_replaces_voice(h: Harness, engine: FakeEngine, video_with_audio: Path) -> None:
@@ -445,3 +620,19 @@ async def test_user_is_told_when_music_was_removed(h: Harness, engine: FakeEngin
     engine.music_in_sample = True
     await clone(h, video_with_audio)
     assert "Голос клонирован" in h.tg.last_text() and "отделил от них голос" in h.tg.last_text()
+
+
+
+async def test_file_too_big_for_telegram_is_sent_at_half_the_bitrate(
+    h: Harness, video_with_audio: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import bot.handlers
+
+    await clone(h, video_with_audio)
+    text = "Первое предложение. Второе предложение. Третье! Четвёртое? Пятое. Шестое."
+    await h.send_text(text)
+    usual = len(h.tg.of(SendDocument)[-1].document.data)
+    monkeypatch.setattr(bot.handlers, "MAX_UPLOAD_BYTES", usual - 1)
+    await h.send_text(text)
+    smaller = len(h.tg.of(SendDocument)[-1].document.data)
+    assert smaller < 0.7 * usual

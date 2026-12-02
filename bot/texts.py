@@ -33,6 +33,10 @@ def error(message: object) -> str:
     return f"{WARN} {message}"
 
 
+def _any_text(max_chars: int) -> str:
+    return f"текст до {max_chars} символов" if max_chars else "текст любой длины"
+
+
 def start(max_chars: int, max_sample_seconds: int) -> str:
     return (
         f"{ROBOT} <b>Привет! Я клонирую голос и озвучиваю им текст.</b>\n\n"
@@ -41,8 +45,8 @@ def start(max_chars: int, max_sample_seconds: int) -> str:
         "голосовое или аудиофайл, где чётко слышно голос одного человека (лучше 30 сек – 2 мин), "
         "и я клонирую его. Музыку на фоне я уберу сам, но с чистой записью голос получится похожее.\n"
         f"{CHECK} <b>Шаг 2.</b> Если клонируете голос — подтвердите, что имеете право его использовать.\n"
-        f"{EDIT} <b>Шаг 3.</b> Присылайте <b>текст до {max_chars} символов</b> — я пришлю "
-        "озвучку этим голосом.\n\n"
+        f"{EDIT} <b>Шаг 3.</b> Присылайте <b>{_any_text(max_chars)}</b> — я пришлю "
+        "озвучку этим голосом. Длинный текст можно прислать и файлом .txt.\n\n"
         "Голос запоминается: можно присылать сколько угодно текстов подряд. "
         "Новое видео заменит голос.\n\n"
         f"{LINES} Пишите по-русски и со знаками препинания — на них я делаю паузы. Ударения и букву «ё» "
@@ -154,13 +158,25 @@ NO_VOICE = (
     "или аудио с голосом, который нужно клонировать."
 )
 UNSUPPORTED = f"{INFO} Я понимаю видео, кружочки, голосовые, аудиофайлы и текст."
-UNSUPPORTED_DOC = f"{INFO} Этот файл не похож на видео или аудио. Пришлите видео, аудио или голосовое."
+UNSUPPORTED_DOC = (
+    f"{INFO} Этот файл не похож на видео, аудио или текст. Пришлите видео, аудио, голосовое "
+    "или текстовый файл .txt."
+)
 UNKNOWN_COMMAND = "Не знаю такой команды. /help — справка."
 INTERNAL_ERROR = f"{WARN} Что-то пошло не так. Попробуйте ещё раз."
 EMPTY_TEXT = "Пришлите непустой текст."
 CONSENT_YES = "Это мой голос / есть согласие"
 CONSENT_NO = "Отмена"
 RESULT_CAPTION = f"{SPEAKER} Озвучка готова"
+STOP_BUTTON = "Остановить"
+STOPPING = f"{CLOCK} Останавливаю… Закончу текущий фрагмент и остановлюсь."
+STOPPING_ALERT = "Останавливаю"
+NOTHING_TO_STOP = "Сейчас ничего не озвучивается"
+TEXT_FILE_EMPTY = f"{INFO} В этом файле нет текста."
+
+
+def too_big_text_file(size_mb: float, limit_mb: int) -> str:
+    return f"{FOLDER} Текстовый файл весит {size_mb:.1f} МБ — это больше {limit_mb} МБ. Разделите его на несколько файлов."
 
 
 def too_big(size_mb: float) -> str:
@@ -200,7 +216,7 @@ def cloned(max_chars: int, cleaned: bool = False) -> str:
         )
     return (
         f"{CHECK} <b>Голос клонирован!</b>\n\n{note}"
-        f"Теперь присылайте текст до {max_chars} символов — озвучу его этим голосом."
+        f"Теперь присылайте {_any_text(max_chars)} — озвучу его этим голосом."
     )
 
 
@@ -284,14 +300,38 @@ def cloning(loaded: bool, queue_length: int) -> str:
 def _eta(seconds: float) -> str:
     if seconds < 50:
         return f"~{max(10, round(seconds / 10) * 10)} сек"
-    return f"~{max(1, round(seconds / 60))} мин"
+    minutes = max(1, round(seconds / 60))
+    if minutes < 90:
+        return f"~{minutes} мин"
+    hours, minutes = divmod(round(minutes / 10) * 10, 60)
+    return f"~{hours} ч {minutes} мин" if minutes else f"~{hours} ч"
 
 
-def generating(length: int, seconds: float, loaded: bool, queue_length: int) -> str:
-    return f"{SPEAKER} Озвучиваю {length} символов… Примерно {_eta(seconds)}." + _wait_note(loaded, queue_length)
+def generating(length: int, seconds: float, loaded: bool, queue_length: int, parts: int = 1) -> str:
+    note = f" Пришлю {parts} файлами, каждый — как только будет готов." if parts > 1 else ""
+    return (
+        f"{SPEAKER} Озвучиваю {length} символов… Примерно {_eta(seconds)}.{note}"
+        + _wait_note(loaded, queue_length)
+    )
 
 
-def progress(length: int, done: int, total: int) -> str:
+def progress(length: int, done: int, total: int, part: int = 1, parts: int = 1) -> str:
     filled = round(10 * done / total)
     bar = "▓" * filled + "░" * (10 - filled)
-    return f"{SPEAKER} Озвучиваю {length} символов…\n{bar} {done}/{total} фрагментов"
+    which = f"Часть {part} из {parts}\n" if parts > 1 else ""
+    return f"{SPEAKER} Озвучиваю {length} символов…\n{which}{bar} {done}/{total} фрагментов"
+
+
+def result_caption(part: int = 1, parts: int = 1) -> str:
+    return f"{RESULT_CAPTION}: часть {part} из {parts}" if parts > 1 else RESULT_CAPTION
+
+
+def sent_so_far(sent: int, parts: int) -> str:
+    """What the user already has when a long voiceover stops before its end."""
+    if parts <= 1 or sent <= 0:
+        return ""
+    return f" Готовые части ({sent} из {parts}) уже отправлены выше."
+
+
+def stopped(sent: int, parts: int) -> str:
+    return f"{CROSS} Остановил озвучку.{sent_so_far(sent, parts)}"

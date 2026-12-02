@@ -165,9 +165,10 @@ async def test_premium_emoji_can_be_switched_off(settings: Settings, tts_wav: Pa
     await h.send_text("Привет.")
     sent = h.tg.of(SendMessage) + h.tg.of(EditMessageText)
     assert sent and all(TAG not in m.text for m in sent)
-    [prompt] = [m for m in h.tg.of(SendMessage) if m.reply_markup]
+    prompt, status = [m for m in h.tg.of(SendMessage) if m.reply_markup]
     assert icons(prompt) == [None, None]
     assert labels(prompt) == ["✅ Это мой голос / есть согласие", "❌ Отмена"]
+    assert icons(status) == [None] and labels(status) == ["❌ Остановить"]
     assert h.tg.of(SendDocument)[-1].caption == "🔊 Озвучка готова"
 
 

@@ -169,7 +169,8 @@ async def main() -> None:
     else:
         log.info("Mini app has no public address (WEBAPP_URL): voices are chosen in the chat only")
     me = await bot.get_me()
-    log.info("Bot @%s started (ESpeech-TTS, data in %s, max %d chars)", me.username, settings.data_dir, settings.max_text_chars)
+    limit = f"max {settings.max_text_chars} chars" if settings.max_text_chars else "texts of any length"
+    log.info("Bot @%s started (ESpeech-TTS, data in %s, %s)", me.username, settings.data_dir, limit)
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:

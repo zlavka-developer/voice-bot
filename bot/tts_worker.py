@@ -189,6 +189,11 @@ def ping() -> bool:
     return _model is not None
 
 
+def memory_mb() -> int:
+    """Memory this worker holds right now (-1 when it cannot be read)."""
+    return _rss_mb()
+
+
 # --------------------------------------------------------------------------- text
 
 
