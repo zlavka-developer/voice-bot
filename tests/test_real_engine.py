@@ -113,3 +113,22 @@ def test_voice_is_taken_out_of_music() -> None:
     assert len(voice) == len(speech)
     left = float(np.dot(voice - speech, music) / np.dot(music, music))        # ...and what is left of it is small
     assert abs(left) < 0.2, left                                              # at least 14 dB quieter
+
+
+@needs_models
+async def test_ready_made_voice_speaks_without_cloning(tmp_path: Path) -> None:
+    from bot import presets
+
+    presets.catalog.cache_clear()
+    h, settings = make_harness(tmp_path)
+    try:
+        await h.press("voice:pick:daniil")
+        assert "Даниил" in h.tg.last_text()
+        await h.send_text("Привет! Скорость — 0,4 м/с, это 2%.")
+        [sent] = h.tg.of(SendDocument)
+        out = tmp_path / "preset.mp3"
+        out.write_bytes(sent.document.data)
+        assert 3 < await probe_duration(out) < 15
+        assert not list(settings.voices_dir.glob("*.pt"))                    # nothing was cloned
+    finally:
+        await h.engine.close()

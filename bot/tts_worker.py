@@ -432,6 +432,7 @@ def _load_preset(path: str) -> dict:
         raise ValueError(f"expected {SAMPLE_RATE} Hz, got {sr}")
     voice = reference_voice(clip.mean(axis=1), preset.text)
     voice["pitch_samples"] = list(preset.pitch_samples)
+    voice["speed"] = preset.speed
     return voice
 
 
@@ -450,7 +451,8 @@ def _probe_pitch(voice: dict) -> list[float]:
         return samples
     for number, text in enumerate(PITCH_PROBES):
         try:
-            measured = median_pitch(_synthesize(voice, spoken_form(text), 1.0, seed=7000 + number), SAMPLE_RATE)
+            wav = _synthesize(voice, spoken_form(text), float(voice.get("speed", 1.0)), seed=7000 + number)
+            measured = median_pitch(wav, SAMPLE_RATE)
         except Exception:  # noqa: BLE001 — the voice works without the probes
             log.exception("Pitch probe failed")
             break
@@ -557,6 +559,7 @@ def _best_take(voice: dict, marked: str, plain: str, speed: float, seed: int, at
     off, because then the planned duration was simply too short."""
     best: dict | None = None
     slowdown = 0.0
+    speed = speed * float(voice.get("speed", 1.0))            # a ready-made voice may have a pace of its own
     for attempt in range(attempts):
         take = _take(voice, marked, plain, speed * (1.0 - slowdown), seed=1000 * attempt + seed,
                      steps=None if attempt == 0 else max(_steps, RETRY_STEPS))

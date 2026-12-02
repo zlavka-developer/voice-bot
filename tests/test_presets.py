@@ -126,3 +126,19 @@ async def test_unknown_voice_button_is_harmless(h: Harness) -> None:
     assert h.tg.of(AnswerCallbackQuery)[-1].show_alert and h.engine.selected == {}
     await h.press("voice:play:ghost")
     assert not h.tg.of(SendAudio)
+
+
+def test_voices_shipped_with_the_bot_are_complete() -> None:
+    import soundfile as sf
+
+    presets.catalog.cache_clear()
+    voices = presets.catalog()
+    assert [v.name for v in voices] == ["Максим", "Виктор", "Артём", "Даниил", "Кирилл"]
+    assert len({v.id for v in voices}) == 5
+    for voice in voices:
+        info = sf.info(str(voice.wav))
+        assert (info.samplerate, info.channels) == (24000, 1) and 5.0 <= info.duration <= 10.5, voice.id
+        assert voice.preview.is_file() and 50_000 < voice.preview.stat().st_size < 300_000, voice.id
+        assert voice.about and len(voice.text) > 40 and voice.text[-1] in ".!?", voice.id
+        assert 0.8 <= voice.speed <= 1.0 and len(voice.pitch_samples) == 3, voice.id
+        assert all(70 < hz < 200 for hz in voice.pitch_samples), voice.id        # male voices

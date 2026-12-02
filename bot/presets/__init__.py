@@ -23,6 +23,7 @@ class Preset:
     about: str           # one line: what the voice is like
     text: str            # what is said in the reference clip
     pitch_samples: tuple[float, ...] = ()
+    speed: float = 1.0   # below 1: speak a little slower than the recording (the volunteers read briskly)
 
     @property
     def wav(self) -> Path:
@@ -41,7 +42,8 @@ def catalog() -> tuple[Preset, ...]:
     except (OSError, ValueError):
         return ()
     voices = [
-        Preset(v["id"], v["name"], v.get("about", ""), v["text"], tuple(v.get("pitch_samples") or ()))
+        Preset(v["id"], v["name"], v.get("about", ""), v["text"], tuple(v.get("pitch_samples") or ()),
+               float(v.get("speed", 1.0)))
         for v in raw
     ]
     return tuple(v for v in voices if v.wav.is_file())
