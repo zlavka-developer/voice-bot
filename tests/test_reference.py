@@ -152,3 +152,7 @@ def test_repeated_words_reject_the_take() -> None:
     assert not judge({**HEARD, "extra": 2}, GOOD, cut_off=False)[0]
     assert not judge({**HEARD, "ratio": 0.5}, GOOD, cut_off=False)[0]
 
+
+
+def test_word_said_with_a_stop_in_the_middle_rejects_the_take() -> None:
+    assert not judge(HEARD, GOOD, cut_off=False, hesitates=True)[0]      # every letter is there, yet it stutters

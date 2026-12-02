@@ -37,6 +37,7 @@ CUT_OFF_SLOWDOWN = 0.12      # more time for the next take when the last word di
 HARD_WORD_SCORE = -4.0       # a word scored below this is garbled or missing: the take is rejected
 EDGE_WORD_SCORE = -0.3       # an edge word scored above this is there, whatever the recogniser wrote
 SOFT_ATTEMPTS = 2            # takes spent on a blemish (a slurred word, an odd pitch) rather than a defect
+WORD_HOLE_SECONDS = 0.15     # silence inside a word longer than this is a hesitation (real speech: up to ~0.1 s)
 PITCH_TOLERANCE = 3.0        # semitones a sentence may differ from the usual pitch of the voice
 PITCH_HEADROOM = 2.0         # more room upwards for exclamations and questions
 PITCH_HISTORY = 12           # recent sentences that define the usual pitch
@@ -528,7 +529,9 @@ def _take(voice: dict, marked: str, plain: str, speed: float, seed: int, steps: 
     """One generation of a piece of text and what the checks say about it."""
     from .align import acoustic_check
     from .normalize import normalize
-    from .pauses import ABRUPT_END_DB, CUT_OFF_END_DB, drop_trailing_sound, end_level_db, listening_check
+    from .pauses import (
+        ABRUPT_END_DB, CUT_OFF_END_DB, drop_trailing_sound, end_level_db, listening_check, silence_inside_words,
+    )
     from .prosody import median_pitch, semitones
 
     wav = _synthesize(voice, marked, speed, seed=seed, steps=steps)
@@ -544,7 +547,10 @@ def _take(voice: dict, marked: str, plain: str, speed: float, seed: int, steps: 
     acoustic = acoustic_check(aligned)                       # is every word clearly there?
     heard = listening_check(plain, normalize(_heard(wav))) if audible else {
         "ratio": 0.0, "first": False, "last": False, "extra": 0, "ok": False}   # nothing repeated or added?
-    words_ok, last_missing = judge(heard, acoustic, cut_off=end_db > CUT_OFF_END_DB)
+    # A word said with a stop in the middle ("рас…сказ") has all its letters: only the silence gives it away.
+    hole = silence_inside_words(wav, SAMPLE_RATE, [(start, end) for _, start, end, _ in aligned]) if aligned else 0.0
+    words_ok, last_missing = judge(heard, acoustic, cut_off=end_db > CUT_OFF_END_DB,
+                                   hesitates=hole > WORD_HOLE_SECONDS)
     abrupt = end_db > ABRUPT_END_DB                          # the last sound has not quite died away
     clean = acoustic["ok"] and not abrupt                    # no word is even slurred
     # Is the sentence in the usual register of the voice, or did it come out an interval off?
@@ -561,21 +567,41 @@ def _take(voice: dict, marked: str, plain: str, speed: float, seed: int, steps: 
             - 0.02 * max(0.0, end_db - ABRUPT_END_DB))
     return {"wav": wav, "aligned": aligned, "heard": heard, "acoustic": acoustic, "words_ok": words_ok,
             "ok": words_ok and clean and off_by == 0.0, "rank": rank, "pitch": pitch, "offset": offset,
-            "end_db": round(end_db, 1), "last_missing": last_missing}
+            "end_db": round(end_db, 1), "last_missing": last_missing, "hole": round(hole, 2)}
 
 
-def judge(heard: dict, acoustic: dict, cut_off: bool) -> tuple[bool, bool]:
+def judge(heard: dict, acoustic: dict, cut_off: bool, hesitates: bool = False) -> tuple[bool, bool]:
     """(the take can be used, its last word is missing) for one take.
 
     The acoustic model is the judge of garbled and missing words, the recogniser of repeated
     ones. An edge word is there when either of them finds it: the recogniser alone misspells
     too often ("майтник" for "маятник") and had the bot redo sentences that were fine. And
-    the clip must not stop in the middle of a sound (``cut_off``)."""
+    the clip must not stop in the middle of a sound (``cut_off``) or have a word with a
+    silence in the middle of it (``hesitates``)."""
     first_ok = heard["first"] or acoustic["first"] >= EDGE_WORD_SCORE
     last_ok = heard["last"] or acoustic["last"] >= EDGE_WORD_SCORE
     usable = bool(acoustic["worst"] >= HARD_WORD_SCORE and first_ok and last_ok and not cut_off
-                  and heard["extra"] <= 1 and heard["ratio"] >= 0.6)
+                  and not hesitates and heard["extra"] <= 1 and heard["ratio"] >= 0.6)
     return usable, not last_ok
+
+
+def _pauses_between_words(wav: Any, plain: str, planned: list, room: Any) -> list:
+    """The planned pauses that really fall between two words.
+
+    A pause with a piece of a word on either side of it ("рас…сказ") is heard as a stutter,
+    while a comma read without a pause is not noticed at all. So the clip with the pauses in
+    it is laid against the text once more, and a pause found inside a word is left out."""
+    from .pauses import add_pauses, inserts_inside_words
+
+    if not planned:
+        return planned
+    aligned = _align(add_pauses(wav, SAMPLE_RATE, planned, room), plain)
+    if not aligned:                                     # cannot be checked: only lengthen real silences
+        return [pause for pause in planned if not pause.through_sound]
+    inside = inserts_inside_words(planned, [(start, end) for _, start, end, _ in aligned], SAMPLE_RATE)
+    if inside:
+        log.info("%d of %d pause(s) would fall inside a word — left out", len(inside), len(planned))
+    return [pause for pause in planned if pause not in inside]
 
 
 def _best_take(voice: dict, marked: str, plain: str, speed: float, seed: int, attempts: int) -> dict:
@@ -602,8 +628,8 @@ def _best_take(voice: dict, marked: str, plain: str, speed: float, seed: int, at
         if not take["words_ok"]:
             if take["last_missing"]:
                 slowdown = min(slowdown + CUT_OFF_SLOWDOWN, 0.3)
-            log.warning("Take failed the check (heard %s, acoustic %s, end %+.0f dB) — generating again",
-                        take["heard"], take["acoustic"], take["end_db"])
+            log.warning("Take failed the check (heard %s, acoustic %s, end %+.0f dB, silence inside a word %.2f s)"
+                        " — generating again", take["heard"], take["acoustic"], take["end_db"], take["hole"])
         else:
             log.info("Take has a blemish (worst word %.1f, %+.1f semitones from the usual pitch, end %+.0f dB)"
                      " — one more try", take["acoustic"]["worst"], take["offset"], take["end_db"])
@@ -635,8 +661,8 @@ def synthesize_batch(
     import soundfile as sf
 
     from .pauses import (
-        PauseSettings, TimedWord, _kind_of_tail, enforce_pauses, fill_edges, room_tone, soften_end, split_in_two,
-        trim_silence,
+        PauseSettings, TimedWord, _kind_of_tail, add_pauses, fill_edges, plan_pauses, room_tone, soften_end,
+        split_in_two, trim_silence,
     )
     from .stress import strip_marks
 
@@ -656,9 +682,11 @@ def synthesize_batch(
             return wav
         if take["aligned"]:
             words = [TimedWord(start, end, word) for word, start, end, _ in take["aligned"]]
-            wav, stats = enforce_pauses(wav, SAMPLE_RATE, plain, words, settings, boundary_slack=0.02, room=room)
-            added += stats.get("added_s", 0.0)
-            take["extended"] = stats.get("extended", 0)
+            planned, _ = plan_pauses(wav, SAMPLE_RATE, plain, words, settings, boundary_slack=0.02)
+            pauses = _pauses_between_words(wav, plain, planned, room)
+            wav = add_pauses(wav, SAMPLE_RATE, pauses, room)
+            added += sum(p.samples for p in pauses) / SAMPLE_RATE
+            take["extended"], take["left_out"] = len(pauses), len(planned) - len(pauses)
         return fill_edges(soften_end(trim_silence(wav, SAMPLE_RATE), SAMPLE_RATE), SAMPLE_RATE, room=room)
 
     for index, (text, out, kind) in enumerate(zip(texts, out_wavs, kinds)):
@@ -696,16 +724,18 @@ def synthesize_batch(
         sf.write(out, wav, SAMPLE_RATE, subtype="PCM_16")
         results.append({"seconds": len(wav) / SAMPLE_RATE, "attempts": best["attempts"],
                         "words": best["heard"]["ratio"], "ok": best["ok"],
-                        "pauses": {"extended": sum(take.get("extended", 0) for take, _ in pieces)},
+                        "pauses": {"extended": sum(take.get("extended", 0) for take, _ in pieces),
+                                   "left_out": sum(take.get("left_out", 0) for take, _ in pieces)},
                         "pitch": round(best["offset"], 1), "split": bool(best.get("split"))})
     audio = sum(r["seconds"] for r in results)
     took = time.time() - started
     log.info(
         "%d unit(s): %.1f s audio in %.1f s (x%.2f realtime), %d MB RAM, words heard=%s, attempts=%s, "
-        "pitch=%s, pauses extended=%d (+%.1f s)",
+        "pitch=%s, pauses extended=%d (+%.1f s), left out=%d",
         len(texts), audio, took, took / max(audio, 0.1), _rss_mb(), [r["words"] for r in results],
         [r["attempts"] for r in results], [r["pitch"] for r in results],
         sum(r["pauses"].get("extended", 0) for r in results), added,
+        sum(r["pauses"].get("left_out", 0) for r in results),
     )
     return results
 
