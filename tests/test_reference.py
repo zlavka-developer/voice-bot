@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from bot.engine import effective_cpus
-from bot.tts_worker import HOP_LENGTH, SAMPLE_RATE, planned_frames
+from bot.tts_worker import HOP_LENGTH, SAMPLE_RATE, judge, planned_frames
 from bot.reference import Word, pick_reference_window, window_text
 
 
@@ -118,3 +118,37 @@ def test_quietest_music_wins() -> None:
     assert words[j].end <= 15.0
     short = words[:16]                                                       # 8 s: shorter than max_len
     assert pick_reference_window(short, min_len=5.0, target=8.0, max_len=10.5, background=loud_then_quiet) is not None
+
+
+GOOD = {"worst": -0.1, "first": -0.0, "last": -0.0, "ok": True}
+HEARD = {"ratio": 1.0, "first": True, "last": True, "extra": 0, "ok": True}
+
+
+def test_take_with_every_word_and_a_natural_end_is_accepted() -> None:
+    assert judge(HEARD, GOOD, cut_off=False) == (True, False)
+
+
+def test_recogniser_misspelling_an_edge_word_does_not_reject_a_clear_take() -> None:
+    # "майтник" for "маятник": the recogniser misses the first word, the acoustic model has no doubt
+    assert judge({**HEARD, "ratio": 0.9, "first": False}, GOOD, cut_off=False) == (True, False)
+    assert judge({**HEARD, "last": False}, GOOD, cut_off=False) == (True, False)
+
+
+def test_edge_word_neither_judge_is_sure_of_rejects_the_take() -> None:
+    assert judge({**HEARD, "first": False}, {**GOOD, "first": -0.8}, cut_off=False) == (False, False)
+    assert judge({**HEARD, "last": False}, {**GOOD, "last": -0.8}, cut_off=False) == (False, True)   # it did not fit in
+
+
+def test_take_that_stops_in_the_middle_of_a_sound_is_rejected() -> None:
+    assert judge(HEARD, GOOD, cut_off=True) == (False, False)     # its words are all there: more time would not help
+
+
+def test_garbled_word_rejects_and_a_slurred_one_does_not() -> None:
+    assert judge(HEARD, {**GOOD, "worst": -3.0, "ok": False}, cut_off=False)[0]        # a blemish, not a defect
+    assert not judge(HEARD, {**GOOD, "worst": -5.0, "ok": False}, cut_off=False)[0]
+
+
+def test_repeated_words_reject_the_take() -> None:
+    assert not judge({**HEARD, "extra": 2}, GOOD, cut_off=False)[0]
+    assert not judge({**HEARD, "ratio": 0.5}, GOOD, cut_off=False)[0]
+

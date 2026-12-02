@@ -33,9 +33,10 @@ WEIGHTS_NAME = "model_ema.safetensors"
 MAX_ATTEMPTS = 3             # generations of one unit before the best attempt is accepted
 SPLIT_ATTEMPTS = 2           # ...and of each half, when a unit is said in two parts after that
 RETRY_STEPS = 16             # sampling steps of a retry (the first take uses the configured number)
-WORD_SLOWDOWN = 0.05         # more time for the next take after garbled words...
-CUT_OFF_SLOWDOWN = 0.12      # ...and after an end that was cut off
-CUT_OFF_SCORE = -1.5         # the last word's acoustic score below which the end counts as cut off
+CUT_OFF_SLOWDOWN = 0.12      # more time for the next take when the last word did not fit in
+HARD_WORD_SCORE = -4.0       # a word scored below this is garbled or missing: the take is rejected
+EDGE_WORD_SCORE = -0.3       # an edge word scored above this is there, whatever the recogniser wrote
+SOFT_ATTEMPTS = 2            # takes spent on a blemish (a slurred word, an odd pitch) rather than a defect
 PITCH_TOLERANCE = 3.0        # semitones a sentence may differ from the usual pitch of the voice
 PITCH_HEADROOM = 2.0         # more room upwards for exclamations and questions
 PITCH_HISTORY = 12           # recent sentences that define the usual pitch
@@ -321,7 +322,6 @@ def _without_background(wav: Any, sr: int) -> tuple[Any, float | None, bool, Any
 
 def make_voice(sample_wav: str, out_path: str) -> dict:
     """Pick the reference clip from a recording, transcribe it and save the voice."""
-    import numpy as np
     import soundfile as sf
     import torch
 
@@ -523,19 +523,25 @@ def _take(voice: dict, marked: str, plain: str, speed: float, seed: int, steps: 
     """One generation of a piece of text and what the checks say about it."""
     from .align import acoustic_check
     from .normalize import normalize
-    from .pauses import listening_check
+    from .pauses import ABRUPT_END_DB, CUT_OFF_END_DB, drop_trailing_sound, end_level_db, listening_check
     from .prosody import median_pitch, semitones
 
     wav = _synthesize(voice, marked, speed, seed=seed, steps=steps)
     audible = len(wav) > SAMPLE_RATE // 2
     aligned = _align(wav, plain) if audible else None
+    end_db = end_level_db(wav, SAMPLE_RATE) if audible else 0.0
+    if aligned and end_db > ABRUPT_END_DB:
+        # Something still sounds at the very end. If the last word had died away before it,
+        # it is an added sound: cut it off.
+        shorter = drop_trailing_sound(wav, SAMPLE_RATE, aligned[-1][2])
+        if len(shorter) > SAMPLE_RATE // 10 and end_level_db(shorter, SAMPLE_RATE) <= ABRUPT_END_DB:
+            wav, end_db = shorter, end_level_db(shorter, SAMPLE_RATE)
     acoustic = acoustic_check(aligned)                       # is every word clearly there?
     heard = listening_check(plain, normalize(_heard(wav))) if audible else {
         "ratio": 0.0, "first": False, "last": False, "extra": 0, "ok": False}   # nothing repeated or added?
-    # The acoustic model is the judge of missing words, so the recogniser's own word count only
-    # has to be roughly right; it decides about edges and repetitions.
-    words_ok = bool(acoustic["ok"] and heard["first"] and heard["last"] and heard["extra"] <= 1
-                    and heard["ratio"] >= 0.6)
+    words_ok, last_missing = judge(heard, acoustic, cut_off=end_db > CUT_OFF_END_DB)
+    abrupt = end_db > ABRUPT_END_DB                          # the last sound has not quite died away
+    clean = acoustic["ok"] and not abrupt                    # no word is even slurred
     # Is the sentence in the usual register of the voice, or did it come out an interval off?
     usual, tolerance = _usual_pitch(voice)
     too_high = tolerance + (PITCH_HEADROOM if plain.rstrip().endswith(("!", "?")) else 0.0)
@@ -543,20 +549,41 @@ def _take(voice: dict, marked: str, plain: str, speed: float, seed: int, steps: 
     pitch = measured[0] if measured and measured[1] >= 0.4 else None
     offset = semitones(pitch, usual) if pitch and usual else 0.0
     off_by = max(0.0, offset - too_high, -tolerance - offset)
-    # The words decide first (2 points); among equals the pitch closest to the usual one.
+    # The words decide first (2 points); among equals the cleaner end and the pitch closest to
+    # the usual one.
     rank = (2.0 * words_ok + heard["ratio"] + 0.15 * heard["first"] + 0.15 * heard["last"]
-            - 0.1 * heard["extra"] + 0.05 * max(acoustic["worst"], -10.0) - 0.25 * min(off_by, 6.0))
+            - 0.1 * heard["extra"] + 0.05 * max(acoustic["worst"], -10.0) - 0.25 * min(off_by, 6.0)
+            - 0.02 * max(0.0, end_db - ABRUPT_END_DB))
     return {"wav": wav, "aligned": aligned, "heard": heard, "acoustic": acoustic, "words_ok": words_ok,
-            "ok": words_ok and off_by == 0.0, "rank": rank, "pitch": pitch, "offset": offset,
-            "cut_off": not heard["last"] or acoustic.get("last", 0.0) < CUT_OFF_SCORE}
+            "ok": words_ok and clean and off_by == 0.0, "rank": rank, "pitch": pitch, "offset": offset,
+            "end_db": round(end_db, 1), "last_missing": last_missing}
+
+
+def judge(heard: dict, acoustic: dict, cut_off: bool) -> tuple[bool, bool]:
+    """(the take can be used, its last word is missing) for one take.
+
+    The acoustic model is the judge of garbled and missing words, the recogniser of repeated
+    ones. An edge word is there when either of them finds it: the recogniser alone misspells
+    too often ("майтник" for "маятник") and had the bot redo sentences that were fine. And
+    the clip must not stop in the middle of a sound (``cut_off``)."""
+    first_ok = heard["first"] or acoustic["first"] >= EDGE_WORD_SCORE
+    last_ok = heard["last"] or acoustic["last"] >= EDGE_WORD_SCORE
+    usable = bool(acoustic["worst"] >= HARD_WORD_SCORE and first_ok and last_ok and not cut_off
+                  and heard["extra"] <= 1 and heard["ratio"] >= 0.6)
+    return usable, not last_ok
 
 
 def _best_take(voice: dict, marked: str, plain: str, speed: float, seed: int, attempts: int) -> dict:
     """Say a piece of text up to ``attempts`` times and keep the best take.
 
-    The first take is quick. A retry starts from other noise, takes more sampling steps (slower
-    but steadier) and gets more time: a little after garbled words, a lot when the end was cut
-    off, because then the planned duration was simply too short."""
+    The first take is quick. A retry starts from other noise and takes more sampling steps
+    (slower but steadier). It gets more time only when the last word did not fit in: measured
+    on ten sentences, 0.3 s of spare time made five of them stop before the last sound had
+    died away and garbled a word in two, against one and none without it. (Saying a spare
+    word after the text and cutting it off was tried too: three sentences in ten came out
+    with a garbled word, against none.) A take with only a blemish — a slurred word, a
+    pitch off the usual one, an end that has not quite died away — is worth one more try,
+    not three."""
     best: dict | None = None
     slowdown = 0.0
     speed = speed * float(voice.get("speed", 1.0))            # a ready-made voice may have a pace of its own
@@ -565,13 +592,16 @@ def _best_take(voice: dict, marked: str, plain: str, speed: float, seed: int, at
                      steps=None if attempt == 0 else max(_steps, RETRY_STEPS))
         if best is None or take["rank"] > best["rank"]:
             best = take
-        if take["ok"]:
+        if take["ok"] or (best["words_ok"] and attempt + 1 >= SOFT_ATTEMPTS):
             break
         if not take["words_ok"]:
-            slowdown = min(slowdown + (CUT_OFF_SLOWDOWN if take["cut_off"] else WORD_SLOWDOWN), 0.4)
-            log.warning("Take failed the check (heard %s, acoustic %s) — generating again", take["heard"], take["acoustic"])
+            if take["last_missing"]:
+                slowdown = min(slowdown + CUT_OFF_SLOWDOWN, 0.3)
+            log.warning("Take failed the check (heard %s, acoustic %s, end %+.0f dB) — generating again",
+                        take["heard"], take["acoustic"], take["end_db"])
         else:
-            log.info("Take is %+.1f semitones from the usual pitch — generating again", take["offset"])
+            log.info("Take has a blemish (worst word %.1f, %+.1f semitones from the usual pitch, end %+.0f dB)"
+                     " — one more try", take["acoustic"]["worst"], take["offset"], take["end_db"])
     assert best is not None
     best["attempts"] = attempt + 1
     return best
@@ -600,7 +630,8 @@ def synthesize_batch(
     import soundfile as sf
 
     from .pauses import (
-        PauseSettings, TimedWord, _kind_of_tail, enforce_pauses, fill_edges, room_tone, split_in_two, trim_silence,
+        PauseSettings, TimedWord, _kind_of_tail, enforce_pauses, fill_edges, room_tone, soften_end, split_in_two,
+        trim_silence,
     )
     from .stress import strip_marks
 
@@ -623,7 +654,7 @@ def synthesize_batch(
             wav, stats = enforce_pauses(wav, SAMPLE_RATE, plain, words, settings, boundary_slack=0.02, room=room)
             added += stats.get("added_s", 0.0)
             take["extended"] = stats.get("extended", 0)
-        return fill_edges(trim_silence(wav, SAMPLE_RATE), SAMPLE_RATE, room=room)
+        return fill_edges(soften_end(trim_silence(wav, SAMPLE_RATE), SAMPLE_RATE), SAMPLE_RATE, room=room)
 
     for index, (text, out, kind) in enumerate(zip(texts, out_wavs, kinds)):
         marked = spoken_form(text)                 # what the model reads: stress marks, no digits or Latin

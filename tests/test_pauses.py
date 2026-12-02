@@ -4,13 +4,18 @@ import numpy as np
 import pytest
 
 from bot.pauses import (
+    CUT_OFF_END_DB,
     PauseSettings,
     TimedWord,
     Unit,
+    drop_trailing_sound,
+    end_level_db,
+    ends_abruptly,
     enforce_pauses,
     listening_check,
     match_ratio,
     measure_pauses,
+    soften_end,
     split_units,
     tokenize,
     trim_silence,
@@ -331,3 +336,79 @@ def test_sentence_is_cut_in_two_at_the_middle_mark() -> None:
     assert split_in_two("Да, это так и есть на самом деле.") is None             # a part would be one word
     first, second = split_in_two("Он закр+ыл з+амок, а не зам+ок на дв+ери.")        # stress marks stay in place
     assert (first, second) == ("Он закр+ыл з+амок,", "а не зам+ок на дв+ери.")
+
+
+def _phrase(seconds: float = 1.5, decay: float = 0.25, sr: int = 24000) -> np.ndarray:
+    """A voiced sound that dies away over the last ``decay`` seconds, like a spoken phrase."""
+    t = np.arange(int(seconds * sr)) / sr
+    wav = 0.2 * np.sin(2 * np.pi * 180 * t)
+    n = int(decay * sr)
+    wav[-n:] *= np.linspace(1.0, 0.0, n) ** 3
+    return wav.astype(np.float32)
+
+
+def test_a_phrase_that_dies_away_does_not_end_abruptly() -> None:
+    assert not ends_abruptly(_phrase(), 24000)
+
+
+def test_a_phrase_stopped_in_the_middle_of_a_sound_ends_abruptly() -> None:
+    cut = _phrase()[: -int(0.2 * 24000)]                 # stop it before most of the decay
+    assert ends_abruptly(cut, 24000)
+    assert end_level_db(cut, 24000) > -6
+
+
+def test_silence_or_a_tiny_clip_is_not_an_abrupt_end() -> None:
+    assert not ends_abruptly(np.zeros(24000, dtype=np.float32), 24000)
+    assert not ends_abruptly(np.ones(100, dtype=np.float32), 24000)
+
+
+def test_abrupt_end_is_faded_out_and_a_natural_one_is_left_alone() -> None:
+    cut = _phrase()[: -int(0.2 * 24000)]
+    soft = soften_end(cut, 24000)
+    assert len(soft) == len(cut)
+    assert abs(soft[-1]) < 1e-4 and np.max(np.abs(soft[-24:])) < 0.002      # ends at zero: no click
+    assert np.array_equal(soft[: -int(0.04 * 24000)], cut[: -int(0.04 * 24000)])   # only the last 40 ms change
+    natural = _phrase()
+    assert soften_end(natural, 24000) is natural
+
+
+def _with_added_sound(gap: float, sr: int = 24000) -> tuple[np.ndarray, float]:
+    """A phrase, ``gap`` seconds of silence and a sound the model added, which runs to the
+    end of the clip; also where the aligner hears the phrase's last sound."""
+    phrase = _phrase(1.0)
+    added = 0.1 * np.sin(2 * np.pi * 700 * np.arange(int(0.12 * sr)) / sr)
+    wav = np.concatenate([phrase, np.zeros(int(gap * sr)), added]).astype(np.float32)
+    return wav, 0.9                                  # the last sound is heard before it has died away
+
+
+def test_sound_added_after_the_phrase_is_cut_off_in_the_pause() -> None:
+    wav, last_end = _with_added_sound(0.25)
+    assert ends_abruptly(wav, 24000)
+    cut = drop_trailing_sound(wav, 24000, last_end)
+    assert 0.95 <= len(cut) / 24000 <= 1.15           # the whole phrase and a little silence, no more
+    assert np.array_equal(cut, wav[: len(cut)])
+    assert not ends_abruptly(cut, 24000) and end_level_db(cut, 24000) < -40
+
+
+def test_phrase_cut_in_the_middle_of_its_last_sound_is_left_as_it_is() -> None:
+    cut_off = _phrase()[: -int(0.2 * 24000)]          # nothing dies away after the last word
+    assert drop_trailing_sound(cut_off, 24000, 1.2) is cut_off
+
+
+def test_phrase_that_ends_naturally_keeps_its_ending() -> None:
+    natural = _phrase(1.0)
+    kept = drop_trailing_sound(natural, 24000, 0.9)
+    assert len(kept) / 24000 >= 0.93                  # only dead silence may go
+    assert not ends_abruptly(kept, 24000)
+
+
+def test_times_outside_the_clip_do_not_break_the_cut() -> None:
+    wav, _ = _with_added_sound(0.25)
+    assert drop_trailing_sound(wav, 24000, 9.0) is wav
+    assert len(drop_trailing_sound(wav, 24000, -1.0)) > 0
+
+
+def test_end_that_has_not_died_away_and_one_cut_in_mid_sound_are_told_apart() -> None:
+    fading = _phrase()[: -int(0.125 * 24000)]         # stopped halfway through the decay
+    assert ends_abruptly(fading, 24000) and not ends_abruptly(fading, 24000, louder_than=CUT_OFF_END_DB)
+    assert ends_abruptly(_phrase()[: -int(0.2 * 24000)], 24000, louder_than=CUT_OFF_END_DB)

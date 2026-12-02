@@ -225,6 +225,11 @@ def _longest_quiet_run(env: np.ndarray, lo: int, hi: int, thr: float) -> tuple[i
 
 ROOM_FFT = 512
 ROOM_LOUDEST_DB = -30.0      # pauses never carry a background louder than this, relative to the speech
+# Sentences that end naturally leave the last 30 ms of a take 30-37 dB below the speech.
+ABRUPT_END_DB = -20.0        # a clip whose last 30 ms are louder than this next to its speech ends too soon
+CUT_OFF_END_DB = -10.0       # ...and louder than this: it stops in the middle of a sound
+STILL_SOUNDING_DB = -30.0    # ...and one whose last 10 ms are louder than this gets a short fade-out
+QUIET_END_DB = -35.0         # below this (next to the speech) a word has died away
 
 
 @dataclass(frozen=True)
@@ -332,6 +337,56 @@ def trim_silence(wav: np.ndarray, sr: int, keep: float = 0.08) -> np.ndarray:
     start = max(0, int((loud[0] * hop - keep) * sr))
     end = min(len(wav), int((loud[-1] * hop + 0.02 + keep) * sr))
     return wav[start:end]
+
+
+def drop_trailing_sound(wav: np.ndarray, sr: int, last_end: float) -> np.ndarray:
+    """The clip without what sounds after its last word has died away.
+
+    Now and then the model adds a sound after the sentence (a breath, the start of another
+    syllable) that runs up to the end of the clip. ``last_end`` is where the last word's
+    final sound appears (seconds, from the alignment). If the level falls to silence after
+    that and rises again, the clip is cut in that silence; otherwise it is returned as it is."""
+    hop = 0.01
+    env = rms_envelope(wav, sr, hop)
+    lo = max(int(last_end / hop), 0)
+    if lo >= len(env) - 1:
+        return wav
+    quiet = speech_level(env) * 10 ** (QUIET_END_DB / 20)
+    below = np.nonzero(env[lo:] <= quiet)[0]
+    if len(below) == 0:
+        return wav                                         # the last sound itself runs to the end
+    cut = lo + int(below[0])
+    margin = 0
+    while margin < 8 and cut + 1 < len(env) and env[cut + 1] <= quiet:
+        cut, margin = cut + 1, margin + 1                  # a little of the silence, never what follows it
+    return wav[: int((cut * hop + 0.01) * sr)]
+
+
+def end_level_db(wav: np.ndarray, sr: int, window: float = 0.03) -> float:
+    """How loud the clip's last moment is next to its speech, in dB (speech that died away
+    naturally leaves it far below zero)."""
+    n = int(window * sr)
+    level = speech_level(rms_envelope(wav, sr))
+    if level <= 0 or len(wav) < n:
+        return -120.0
+    tail = float(np.sqrt(np.mean(np.square(wav[-n:], dtype=np.float64))))
+    return float(20.0 * np.log10(max(tail, 1e-9) / level))
+
+
+def ends_abruptly(wav: np.ndarray, sr: int, louder_than: float = ABRUPT_END_DB) -> bool:
+    """True when the clip stops while speech is still sounding: the time planned for the
+    sentence ran out before its last sound did."""
+    return end_level_db(wav, sr) > louder_than
+
+
+def soften_end(wav: np.ndarray, sr: int, fade: float = 0.04) -> np.ndarray:
+    """Fade out a clip that stops while it is still sounding, so that it never ends in a click."""
+    n = min(len(wav), int(fade * sr))
+    if n < 2 or end_level_db(wav, sr, window=0.01) < STILL_SOUNDING_DB:
+        return wav
+    out = wav.copy()
+    out[-n:] *= (0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, n)))).astype(out.dtype)
+    return out
 
 
 def fill_edges(wav: np.ndarray, sr: int, room: Room | None = None) -> np.ndarray:
