@@ -149,7 +149,8 @@ def test_garbled_word_rejects_and_a_slurred_one_does_not() -> None:
 
 
 def test_repeated_words_reject_the_take() -> None:
-    assert not judge({**HEARD, "extra": 2}, GOOD, cut_off=False)[0]
+    assert not judge({**HEARD, "extra": 3}, GOOD, cut_off=False)[0]      # "все все": three letters said twice
+    assert judge({**HEARD, "extra": 2}, GOOD, cut_off=False)[0]          # a couple of stray letters is how people speak
     assert not judge({**HEARD, "ratio": 0.5}, GOOD, cut_off=False)[0]
 
 

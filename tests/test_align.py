@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from bot.align import acoustic_check, align_words, ctc_align, letters_only
+from bot.align import acoustic_check, align_words, ctc_align, heard_letters, letter_check, letters_only
 
 VOCAB = {"<pad>": 0, "|": 1, "а": 2, "б": 3, "в": 4, "д": 5, "е": 6, "о": 7}
 
@@ -73,3 +73,66 @@ def test_acoustic_check_rules() -> None:
     assert acoustic_check([("а", 0.0, 0.05, -5.0), ("это", 0.1, 0.3, 0.0), ("вещи", 0.4, 0.8, -0.1)])["ok"]            # a swallowed "а" is fine
     assert not acoustic_check(None)["ok"]
     assert acoustic_check([])["ok"]
+    # the least clear word is named, so that the log shows what the model cannot say
+    assert acoustic_check([("это", 0.0, 0.2, 0.0), ("«нэнд»,", 0.3, 0.7, -9.1), ("абзац", 0.8, 1.2, -3.0)])["word"] == "нэнд"
+    assert acoustic_check(clean)["word"] == ""
+    # "ор", "эй", "пи": one letter in doubt does not make a short word garbled; a missing one does
+    assert acoustic_check([("гейт:", 0.0, 0.3, 0.0), ("ор", 0.4, 0.5, -6.3), ("би.", 0.6, 0.8, -0.1)])["worst"] == -3.15
+    assert acoustic_check([("гейт:", 0.0, 0.3, 0.0), ("ор", 0.4, 0.5, -13.0), ("би.", 0.6, 0.8, -0.1)])["worst"] < -4.0
+
+
+# --------------------------------------------------------------------------- what is heard, by sound
+
+
+def spoken(text: str, vocab: dict[str, int], frames_per_letter: int = 2) -> np.ndarray:
+    """Log-probabilities of a clip in which ``text`` is said clearly (words separated by "|")."""
+    blank, rows = vocab["<pad>"], []
+    for index, word in enumerate(text.split()):
+        if index:
+            rows += [vocab["|"]] * frames_per_letter
+        for ch in word:
+            rows += [vocab[ch]] * frames_per_letter + [blank]
+    log_probs = np.full((len(rows), len(vocab)), -20.0)
+    log_probs[np.arange(len(rows)), rows] = -0.01
+    return log_probs
+
+
+RU = {ch: i for i, ch in enumerate(["<pad>", "|", *"абвгдежзийклмнопрстуфхцчшщъыьэюя"])}
+
+
+def test_letters_are_heard_as_they_sound() -> None:
+    assert heard_letters(spoken("все результаты сдвинуты", RU), RU) == "все результаты сдвинуты"
+    assert heard_letters(spoken("масса", RU), RU) == "масса"          # a double letter is two sounds, not one
+    assert heard_letters(np.full((5, len(RU)), -20.0), RU) == ""
+
+
+def test_clean_take_passes_the_letter_check() -> None:
+    text = "Все результаты сдвинуты в одну сторону."
+    result = letter_check(text, "все результаты сдвинуты в одну сторону", RU)
+    assert result == {"ratio": 1.0, "first": True, "last": True, "extra": 0, "ok": True}
+    # the sounds matter, not the spelling: a slip of a letter or two is how the model hears people too
+    assert letter_check(text, "все результаты здвинуты в адну сторону", RU)["ok"]
+    assert letter_check("строго пояснила продавщица", "строго пояснила продавщиться", RU)["ok"]
+
+
+def test_word_said_twice_is_noticed() -> None:
+    text = "Все результаты сдвинуты в одну сторону."
+    repeated = letter_check(text, "все все результаты сдвинуты в одну сторону", RU)
+    assert repeated["extra"] == 3 and not repeated["ok"]
+    assert not letter_check(text, "все результаты результаты сдвинуты в одну сторону", RU)["ok"]
+    assert not letter_check(text, "все результаты сдвинуты в одну сторону и еще", RU)["ok"]      # something added at the end
+
+
+def test_missing_or_cut_off_words_are_noticed() -> None:
+    text = "Абсолютные погрешности складываются: ноль и один."
+    assert not letter_check(text, "абсолютные погрешности складываются ноль", RU)["last"]       # the end is missing
+    assert not letter_check(text, "погрешности складываются ноль и один", RU)["first"]          # the beginning is
+    assert not letter_check(text, "совсем другие слова здесь", RU)["ok"]
+    assert not letter_check(text, "", RU)["ok"]
+
+
+def test_terms_and_digits_are_compared_by_sound() -> None:
+    # A recogniser writes "NAND это NND, а потом нот" and "0,0,0,1": the bot said it right both times.
+    assert letter_check("нэнд — это энд, а потом нот.", "нэнд это энд а потом нот", RU)["ok"]
+    assert letter_check("ноль ноль ноль, ноль один ноль", "ноль ноль ноль ноль один ноль", RU)["ok"]
+    assert letter_check("", "что угодно", RU)["ok"]                    # nothing to say: nothing to check

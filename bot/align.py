@@ -11,6 +11,7 @@ Pure numpy, so it is unit-tested without any model.
 
 from __future__ import annotations
 
+import difflib
 import re
 
 import numpy as np
@@ -18,6 +19,14 @@ import numpy as np
 WORD_DELIMITER = "|"
 # Found on generated clips: clean words score about 0 ... -0.8, a garbled or skipped word -4 ... -13.
 WORST_WORD_SCORE = -2.0
+# Measured on 150 recordings of people reading a known text: 99% of the letters are heard (the
+# median; 79% in the worst one), a run of letters that are not in the text is never longer than
+# two, and the ends match in all of them. A word of four or more letters said twice was noticed
+# in 18 of 18 takes.
+SHORT_WORD_WEIGHT = {2: 0.5, 3: 0.75}     # how much the score of a two- and three-letter word counts
+MIN_LETTER_RATIO = 0.7       # share of the text's letters that must be heard
+MAX_EXTRA_LETTERS = 2        # a longer run of letters that are not in the text is a repeated or added word
+EDGE_LETTERS = 4             # how far from the edge of the clip the first and last matching letters may be
 
 
 def ctc_align(log_probs: np.ndarray, tokens: list[int], blank: int = 0) -> list[tuple[int, int]] | None:
@@ -102,21 +111,75 @@ def align_words(
     return result
 
 
+def heard_letters(log_probs: np.ndarray, vocab: dict[str, int], blank: int = 0) -> str:
+    """What the acoustic model hears, letter by letter, with nothing forced on it and no
+    dictionary to tidy it up: the likeliest letter of every frame, repeats merged."""
+    letters = {index: letter for letter, index in vocab.items()}
+    out: list[str] = []
+    previous = blank
+    for index in log_probs.argmax(axis=1):
+        index = int(index)
+        if index != blank and index != previous:
+            out.append(" " if letters.get(index) == WORD_DELIMITER else letters.get(index, ""))
+        previous = index
+    return "".join(ch for ch in out if ch == " " or (len(ch) == 1 and ch.isalpha())).strip()
+
+
+def letter_check(text: str, heard: str, vocab: dict[str, int]) -> dict:
+    """Compare what should have been said with the letters that were heard.
+
+    A speech recogniser writes "NND" for "нэнд" and "0,0,1" for "ноль ноль один": it spells,
+    and its spelling says little about the sound. Here both sides are plain sounds in Russian
+    letters, so only real differences are left:
+
+    ``ratio``  share of the text's letters that were heard, in order;
+    ``extra``  the longest run of letters heard in addition (a repeated word or syllable);
+    ``first`` / ``last``  whether the clip begins and ends as the text does.
+    """
+    want = "".join(letters_only(word, vocab) for word in re.split(r"\s+", text))
+    got = "".join(letters_only(word, vocab) for word in heard.split())
+    if not want:
+        return {"ratio": 1.0, "first": True, "last": True, "extra": 0, "ok": True}
+    matcher = difflib.SequenceMatcher(a=want, b=got, autojunk=False)
+    blocks = [block for block in matcher.get_matching_blocks() if block.size]
+    matched = sum(block.size for block in blocks)
+    extra = 0
+    for op, a0, a1, b0, b1 in matcher.get_opcodes():
+        if op in ("insert", "replace"):
+            extra = max(extra, (b1 - b0) - (a1 - a0))
+    # An edge is in place when the first (last) letters that match are near the edge on both sides.
+    first = bool(blocks) and blocks[0].a <= EDGE_LETTERS and blocks[0].b <= EDGE_LETTERS
+    last = bool(blocks) and (
+        len(want) - (blocks[-1].a + blocks[-1].size) <= EDGE_LETTERS
+        and len(got) - (blocks[-1].b + blocks[-1].size) <= EDGE_LETTERS
+    )
+    ratio = matched / len(want)
+    ok = ratio >= MIN_LETTER_RATIO and extra <= MAX_EXTRA_LETTERS and first and last
+    return {"ratio": round(ratio, 2), "first": first, "last": last, "extra": extra, "ok": ok}
+
+
 def acoustic_check(words: list[tuple[str, float, float, float]] | None) -> dict:
     """Judge a generated clip by how clearly each expected word is heard.
 
     ``worst`` is the lowest word score; ``ok`` is False when a word is garbled or missing.
-    (``first`` / ``last`` — the scores of the edge words — are reported for the log only: a
-    slightly damaged first sound does not move them reliably, so edges are judged by the
-    speech recogniser instead.)
+    ``first`` / ``last`` are the scores of the edge words.
     """
     if words is None:
-        return {"worst": -99.0, "first": -99.0, "last": -99.0, "ok": False}
+        return {"worst": -99.0, "first": -99.0, "last": -99.0, "ok": False, "word": ""}
     if not words:
-        return {"worst": 0.0, "first": 0.0, "last": 0.0, "ok": True}
-    judged = [score for word, _, _, score in words if sum(ch.isalpha() for ch in word) >= 2]
+        return {"worst": 0.0, "first": 0.0, "last": 0.0, "ok": True, "word": ""}
+    # A word's score is the mean over its letters, so in a short word one letter decides it —
+    # and in "ор", "эй", "пи" (English said in Russian letters) that letter is often only spelt
+    # another way by the model ("ар", "ей"). A short word counts in proportion to its length:
+    # it is rejected when it is missing, not when one letter of it is in doubt.
+    judged = [
+        (score * SHORT_WORD_WEIGHT.get(sum(ch.isalpha() for ch in word), 1.0), word)
+        for word, _, _, score in words if sum(ch.isalpha() for ch in word) >= 2
+    ]
     edges = [score for word, _, _, score in words if sum(ch.isalpha() for ch in word) >= 3]
-    worst = min(judged) if judged else 0.0
+    worst, word = min(judged) if judged else (0.0, "")
     first, last = (edges[0], edges[-1]) if edges else (0.0, 0.0)
     ok = worst >= WORST_WORD_SCORE
-    return {"worst": round(worst, 2), "first": round(first, 2), "last": round(last, 2), "ok": ok}
+    # ``word`` — the least clear one — is for the log: it shows what the model cannot say.
+    return {"worst": round(worst, 2), "first": round(first, 2), "last": round(last, 2), "ok": ok,
+            "word": word.strip(".,:;!?…—–\"«»()") if not ok else ""}

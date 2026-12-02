@@ -22,6 +22,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .align import MAX_EXTRA_LETTERS, MIN_LETTER_RATIO
+
 log = logging.getLogger("tts-worker")
 
 SAMPLE_RATE = 24000
@@ -38,6 +40,10 @@ HARD_WORD_SCORE = -4.0       # a word scored below this is garbled or missing: t
 EDGE_WORD_SCORE = -0.3       # an edge word scored above this is there, whatever the recogniser wrote
 SOFT_ATTEMPTS = 2            # takes spent on a blemish (a slurred word, an odd pitch) rather than a defect
 WORD_HOLE_SECONDS = 0.15     # silence inside a word longer than this is a hesitation (real speech: up to ~0.1 s)
+# An end louder than this (next to the speech) is worth one more take. A quieter one that has
+# not quite died away (down to -20 dB) is only faded out: one sentence in five ended like that,
+# and a second take of each cost more time than the fade leaves to hear.
+RETAKE_END_DB = -15.0
 PITCH_TOLERANCE = 3.0        # semitones a sentence may differ from the usual pitch of the voice
 PITCH_HEADROOM = 2.0         # more room upwards for exclamations and questions
 PITCH_HISTORY = 12           # recent sentences that define the usual pitch
@@ -239,14 +245,6 @@ def _transcribe(wav_24k: Any) -> tuple[list, str]:
     return words, info.language
 
 
-def _heard(wav_24k: Any) -> str:
-    """What a listener hears in a generated clip (used to check it)."""
-    segments, _ = _get_whisper().transcribe(
-        _to_16k(wav_24k), language="ru", beam_size=5, vad_filter=False, condition_on_previous_text=False
-    )
-    return " ".join(seg.text.strip() for seg in segments)
-
-
 def _get_aligner() -> tuple[Any, dict]:
     global _aligner
     if _aligner is None:
@@ -260,19 +258,30 @@ def _get_aligner() -> tuple[Any, dict]:
     return _aligner
 
 
-def _align(wav_24k: Any, spoken_text: str) -> list | None:
-    """(word, start, end, score) for every word of ``spoken_text`` in the clip (forced
-    alignment); None when the text does not fit the audio at all."""
+def _listen(wav_24k: Any, spoken_text: str) -> tuple[list | None, dict]:
+    """The clip as the acoustic model hears it, against the text it should contain:
+
+    - (word, start, end, score) for every word of ``spoken_text`` (forced alignment), or None
+      when the text does not fit the audio at all;
+    - how the letters it hears on its own compare with the text (``letter_check``): what is
+      missing, what was added or said twice, whether the edges are in place."""
     import torch
 
-    from .align import align_words
+    from .align import align_words, heard_letters, letter_check
 
     model, vocab = _get_aligner()
     audio = _to_16k(wav_24k)
     audio = (audio - audio.mean()) / max(float(audio.std()), 1e-7)
     with torch.inference_mode():
         log_probs = torch.log_softmax(model(torch.from_numpy(audio)[None]).logits[0], dim=-1).numpy()
-    return align_words(log_probs, vocab, spoken_text, len(audio) / 16000, blank=vocab.get("<pad>", 0))
+    blank = vocab.get("<pad>", 0)
+    aligned = align_words(log_probs, vocab, spoken_text, len(audio) / 16000, blank=blank)
+    return aligned, letter_check(spoken_text, heard_letters(log_probs, vocab, blank), vocab)
+
+
+def _align(wav_24k: Any, spoken_text: str) -> list | None:
+    """(word, start, end, score) for every word of ``spoken_text`` in the clip; see ``_listen``."""
+    return _listen(wav_24k, spoken_text)[0]
 
 
 # --------------------------------------------------------------------------- cloning
@@ -528,15 +537,13 @@ def _synthesize(voice: dict, marked_text: str, speed: float, seed: int, steps: i
 def _take(voice: dict, marked: str, plain: str, speed: float, seed: int, steps: int | None = None) -> dict:
     """One generation of a piece of text and what the checks say about it."""
     from .align import acoustic_check
-    from .normalize import normalize
-    from .pauses import (
-        ABRUPT_END_DB, CUT_OFF_END_DB, drop_trailing_sound, end_level_db, listening_check, silence_inside_words,
-    )
+    from .pauses import ABRUPT_END_DB, CUT_OFF_END_DB, drop_trailing_sound, end_level_db, silence_inside_words
     from .prosody import median_pitch, semitones
 
     wav = _synthesize(voice, marked, speed, seed=seed, steps=steps)
     audible = len(wav) > SAMPLE_RATE // 2
-    aligned = _align(wav, plain) if audible else None
+    nothing = {"ratio": 0.0, "first": False, "last": False, "extra": 0, "ok": False}
+    aligned, heard = _listen(wav, plain) if audible else (None, nothing)       # nothing repeated or added?
     end_db = end_level_db(wav, SAMPLE_RATE) if audible else 0.0
     if aligned and end_db > ABRUPT_END_DB:
         # Something still sounds at the very end. If the last word had died away before it,
@@ -544,14 +551,13 @@ def _take(voice: dict, marked: str, plain: str, speed: float, seed: int, steps: 
         shorter = drop_trailing_sound(wav, SAMPLE_RATE, aligned[-1][2])
         if len(shorter) > SAMPLE_RATE // 10 and end_level_db(shorter, SAMPLE_RATE) <= ABRUPT_END_DB:
             wav, end_db = shorter, end_level_db(shorter, SAMPLE_RATE)
+            heard = _listen(wav, plain)[1]
     acoustic = acoustic_check(aligned)                       # is every word clearly there?
-    heard = listening_check(plain, normalize(_heard(wav))) if audible else {
-        "ratio": 0.0, "first": False, "last": False, "extra": 0, "ok": False}   # nothing repeated or added?
     # A word said with a stop in the middle ("рас…сказ") has all its letters: only the silence gives it away.
     hole = silence_inside_words(wav, SAMPLE_RATE, [(start, end) for _, start, end, _ in aligned]) if aligned else 0.0
     words_ok, last_missing = judge(heard, acoustic, cut_off=end_db > CUT_OFF_END_DB,
                                    hesitates=hole > WORD_HOLE_SECONDS)
-    abrupt = end_db > ABRUPT_END_DB                          # the last sound has not quite died away
+    abrupt = end_db > RETAKE_END_DB                          # the last sound has not died away
     clean = acoustic["ok"] and not abrupt                    # no word is even slurred
     # Is the sentence in the usual register of the voice, or did it come out an interval off?
     usual, tolerance = _usual_pitch(voice)
@@ -563,7 +569,7 @@ def _take(voice: dict, marked: str, plain: str, speed: float, seed: int, steps: 
     # The words decide first (2 points); among equals the cleaner end and the pitch closest to
     # the usual one.
     rank = (2.0 * words_ok + heard["ratio"] + 0.15 * heard["first"] + 0.15 * heard["last"]
-            - 0.1 * heard["extra"] + 0.05 * max(acoustic["worst"], -10.0) - 0.25 * min(off_by, 6.0)
+            - 0.03 * min(heard["extra"], 10) + 0.05 * max(acoustic["worst"], -10.0) - 0.25 * min(off_by, 6.0)
             - 0.02 * max(0.0, end_db - ABRUPT_END_DB))
     return {"wav": wav, "aligned": aligned, "heard": heard, "acoustic": acoustic, "words_ok": words_ok,
             "ok": words_ok and clean and off_by == 0.0, "rank": rank, "pitch": pitch, "offset": offset,
@@ -573,15 +579,18 @@ def _take(voice: dict, marked: str, plain: str, speed: float, seed: int, steps: 
 def judge(heard: dict, acoustic: dict, cut_off: bool, hesitates: bool = False) -> tuple[bool, bool]:
     """(the take can be used, its last word is missing) for one take.
 
-    The acoustic model is the judge of garbled and missing words, the recogniser of repeated
-    ones. An edge word is there when either of them finds it: the recogniser alone misspells
-    too often ("майтник" for "маятник") and had the bot redo sentences that were fine. And
-    the clip must not stop in the middle of a sound (``cut_off``) or have a word with a
-    silence in the middle of it (``hesitates``)."""
+    Both verdicts come from the acoustic model. Laid along the text it scores every word
+    (``acoustic``: garbled and missing words); left to itself it writes down the letters it
+    hears (``heard``: what was added or said twice, and the edges). A speech recogniser used
+    to do the second job, but it spells — "NND" for "нэнд", "0,0,1" for "ноль ноль один",
+    "майтник" for "маятник" — and had the bot redo, up to seven times, sentences that were
+    fine. An edge word is there when either verdict finds it. And the clip must not stop in
+    the middle of a sound (``cut_off``) or have a word with a silence in the middle of it
+    (``hesitates``)."""
     first_ok = heard["first"] or acoustic["first"] >= EDGE_WORD_SCORE
     last_ok = heard["last"] or acoustic["last"] >= EDGE_WORD_SCORE
     usable = bool(acoustic["worst"] >= HARD_WORD_SCORE and first_ok and last_ok and not cut_off
-                  and not hesitates and heard["extra"] <= 1 and heard["ratio"] >= 0.6)
+                  and not hesitates and heard["extra"] <= MAX_EXTRA_LETTERS and heard["ratio"] >= MIN_LETTER_RATIO)
     return usable, not last_ok
 
 
@@ -596,8 +605,8 @@ def _pauses_between_words(wav: Any, plain: str, planned: list, room: Any) -> lis
     if not planned:
         return planned
     aligned = _align(add_pauses(wav, SAMPLE_RATE, planned, room), plain)
-    if not aligned:                                     # cannot be checked: only lengthen real silences
-        return [pause for pause in planned if not pause.through_sound]
+    if not aligned:                                     # cannot be checked
+        return planned
     inside = inserts_inside_words(planned, [(start, end) for _, start, end, _ in aligned], SAMPLE_RATE)
     if inside:
         log.info("%d of %d pause(s) would fall inside a word — left out", len(inside), len(planned))
@@ -648,9 +657,10 @@ def synthesize_batch(
 ) -> list[dict]:
     """Speak text units with the given voice, one WAV per unit.
 
-    Every unit is checked three ways: the alignment model says whether each word is clearly
-    there, Whisper whether anything was repeated, added or cut off, and the pitch whether the
-    sentence is in the voice's usual register rather than several semitones off. A unit that
+    Every unit is checked three ways: the acoustic model says whether each word is clearly
+    there and whether anything was repeated, added or cut off; the silences, whether a word
+    has a stop in the middle of it; and the pitch, whether the sentence is in the voice's
+    usual register rather than several semitones off. A unit that
     fails is generated again (up to MAX_ATTEMPTS, the best attempt wins), and one that still
     has garbled or missing words is said in two shorter parts. Then punctuation is
     enforced: pauses after commas etc. inside the unit are lengthened where the model rushed,
@@ -723,16 +733,16 @@ def synthesize_batch(
                 wav = np.concatenate([wav, room_tone(wav, SAMPLE_RATE, int(tail * SAMPLE_RATE), room=room)])
         sf.write(out, wav, SAMPLE_RATE, subtype="PCM_16")
         results.append({"seconds": len(wav) / SAMPLE_RATE, "attempts": best["attempts"],
-                        "words": best["heard"]["ratio"], "ok": best["ok"],
+                        "letters": best["heard"]["ratio"], "ok": best["ok"],
                         "pauses": {"extended": sum(take.get("extended", 0) for take, _ in pieces),
                                    "left_out": sum(take.get("left_out", 0) for take, _ in pieces)},
                         "pitch": round(best["offset"], 1), "split": bool(best.get("split"))})
     audio = sum(r["seconds"] for r in results)
     took = time.time() - started
     log.info(
-        "%d unit(s): %.1f s audio in %.1f s (x%.2f realtime), %d MB RAM, words heard=%s, attempts=%s, "
+        "%d unit(s): %.1f s audio in %.1f s (x%.2f realtime), %d MB RAM, letters heard=%s, attempts=%s, "
         "pitch=%s, pauses extended=%d (+%.1f s), left out=%d",
-        len(texts), audio, took, took / max(audio, 0.1), _rss_mb(), [r["words"] for r in results],
+        len(texts), audio, took, took / max(audio, 0.1), _rss_mb(), [r["letters"] for r in results],
         [r["attempts"] for r in results], [r["pitch"] for r in results],
         sum(r["pauses"].get("extended", 0) for r in results), added,
         sum(r["pauses"].get("left_out", 0) for r in results),

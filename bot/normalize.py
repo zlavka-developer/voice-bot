@@ -50,8 +50,21 @@ _SYMBOLS = [
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
 _LATIN_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[-'’][A-Za-z0-9]+)*|\d+[A-Za-z][A-Za-z0-9]*")
 _RUNS = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)*|\d+")
+_DIGIT_ROW = re.compile(r"(?<!\d)(?<!\d[,.])\d(?: \d)+(?!\d|[,.]\d)")     # single digits with spaces between them
+_BINARY = re.compile(r"(?<![\d,.])[01]{2,}(?!\d|[,.]\d)")           # "010", "111"
+_LEADING_ZERO = re.compile(r"(?<![\d,.])0[01]+(?!\d|[,.]\d)")
 _ABBREVIATIONS = {"it"}                                    # "IT" is "ай ти", "it" is "ит"
 _CAMEL = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+
+
+def digits_to_words(digits: str) -> str:
+    """Digits read one by one, as people dictate them: "001" -> "ноль-ноль-один".
+
+    The hyphens matter. Given "ноль ноль один" the voice model says one "ноль" (it drops a word
+    repeated right after itself: all of 3 takes; with hyphens none of 3)."""
+    from num2words import num2words
+
+    return "-".join(num2words(int(d), lang="ru") for d in digits if d.isdigit())
 
 
 def number_to_words(number: str) -> str:
@@ -61,7 +74,7 @@ def number_to_words(number: str) -> str:
     number = number.replace(",", ".")
     whole, _, frac = number.partition(".")
     if len(whole) > 12 or (len(whole) > 1 and whole.startswith("0")):     # phone numbers, codes, "007"
-        return " ".join(num2words(int(d), lang="ru") for d in whole + frac)
+        return digits_to_words(whole + frac)
     if frac:
         return num2words(float(number), lang="ru")
     return num2words(int(whole), lang="ru")
@@ -143,6 +156,9 @@ def normalize(text: str) -> str:
         text = pattern.sub(replacement, text)
     text = re.sub(r"(?<=\d)(?=[A-Za-z])", " ", text)       # "4L" -> "4 L": a number times a letter
     text = _LATIN_TOKEN.sub(_latin_token, text)
+    text = _DIGIT_ROW.sub(lambda m: digits_to_words(m.group(0)), text)      # "0 0 1": a row of a table
+    if _LEADING_ZERO.search(text):                             # "000, 001 ... 111": binary, so "111" is not a hundred
+        text = _BINARY.sub(lambda m: digits_to_words(m.group(0)), text)
     text = _NUMBER.sub(lambda m: number_to_words(m.group(0)), text)
     text = " ".join(text.split())
     return re.sub(r"\s+([,.;:!?)…])", r"\1", text).replace("( ", "(")

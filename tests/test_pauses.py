@@ -14,10 +14,8 @@ from bot.pauses import (
     ends_abruptly,
     enforce_pauses,
     inserts_inside_words,
-    listening_check,
     match_ratio,
     measure_pauses,
-    plan_pauses,
     silence_inside_words,
     soften_end,
     split_units,
@@ -131,20 +129,32 @@ def shifted(timed: list[TimedWord], wav_before: np.ndarray, wav_after: np.ndarra
     return [TimedWord(a / SR, b / SR, w.text) for (a, b), w in zip(groups, timed)]
 
 
-def test_rushed_commas_and_full_stops_get_pauses() -> None:
+def test_short_pauses_at_punctuation_are_lengthened() -> None:
     text = "раз, два три. четыре пять, шесть"
     words = ["раз", "два", "три", "четыре", "пять", "шесть"]
-    wav, timed = speech(words, gaps=[0.02, 0.02, 0.02, 0.02, 0.02])       # no real pauses anywhere
+    wav, timed = speech(words, gaps=[0.12, 0.02, 0.12, 0.02, 0.12])       # the voice stops briefly at each mark
     before = pauses_of(wav, text, timed)
-    assert [k for k, _ in before] == ["comma", "sentence", "comma"] and all(sec < 0.06 for _, sec in before)
+    assert [k for k, _ in before] == ["comma", "sentence", "comma"] and all(sec < 0.15 for _, sec in before)
 
     out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS)
-    assert stats["marks"] == 3 and stats["located"] == 3 and stats["extended"] == 3
+    assert stats["marks"] == 3 and stats["located"] == 3 and stats["extended"] == 3 and stats["fluent"] == 0
     after = pauses_of(out, text, shifted(timed, wav, out, text))
     assert after[0][1] >= 0.23 and after[1][1] >= 0.49 and after[2][1] >= 0.23
     added = (len(out) - len(wav)) / SR
     assert added == pytest.approx(stats["added_s"], abs=0.02)
-    assert 0.85 < added < 1.0                                               # 0.24 + 0.5 + 0.24 minus what was there
+    assert 0.55 < added < 0.7                                               # 0.24 + 0.5 + 0.24 minus what was there
+
+
+def test_commas_read_without_a_stop_are_left_alone() -> None:
+    # "то, что нам нужно": people do not stop at such a comma, and the voice did not either.
+    # Cutting running speech to put a pause in is heard as the voice breaking off.
+    text = "раз, два три. четыре пять, шесть"
+    words = ["раз", "два", "три", "четыре", "пять", "шесть"]
+    for gaps in ([0.0] * 5, [0.02] * 5, [0.05] * 5):                        # fused, or only the closure of a "к"
+        wav, timed = speech(words, gaps=gaps)
+        out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS, boundary_slack=0.02)
+        assert np.array_equal(out, wav), gaps
+        assert stats["extended"] == 0 and stats["fluent"] == 3 and stats["located"] == 3
 
 
 def test_existing_long_pauses_are_left_alone() -> None:
@@ -156,33 +166,20 @@ def test_existing_long_pauses_are_left_alone() -> None:
 
 def test_short_pause_is_topped_up_not_doubled() -> None:
     text = "раз, два"
-    wav, timed = speech(["раз", "два"], gaps=[0.1])
+    wav, timed = speech(["раз", "два"], gaps=[0.15])
     out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS)
-    assert (len(out) - len(wav)) / SR == pytest.approx(0.24 - 0.1, abs=0.03)
+    assert (len(out) - len(wav)) / SR == pytest.approx(0.24 - 0.15, abs=0.03)
 
 
 def test_words_without_punctuation_are_untouched() -> None:
-    wav, timed = speech(["раз", "два", "три"], gaps=[0.02, 0.02])
+    wav, timed = speech(["раз", "два", "три"], gaps=[0.12, 0.12])
     out, stats = enforce_pauses(wav, SR, "раз два три", timed, SETTINGS)
     assert stats["marks"] == 0 and np.array_equal(out, wav)
 
 
-def test_cut_through_continuous_sound_does_not_click() -> None:
-    text = "раз, два"
-    wav, timed = speech(["раз", "два"], gaps=[0.0])                         # words fused together
-    out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS)
-    assert stats["extended"] == 1
-    silent = np.flatnonzero(np.abs(out) == 0.0)
-    inside = silent[(silent > 0.15 * SR) & (silent < len(out) - 0.15 * SR)]
-    start, end = inside[0], inside[-1]
-    assert (end - start) / SR >= 0.22
-    # faded edges: the samples right next to the inserted silence are near zero
-    assert abs(out[start - 1]) < 0.05 and abs(out[end + 1]) < 0.05
-
-
 def test_transcript_mismatch_is_tolerated() -> None:
     text = "раз, два три, четыре"
-    wav, timed = speech(["раз", "два", "тры", "четыре"], gaps=[0.02, 0.02, 0.02])   # third word misheard
+    wav, timed = speech(["раз", "два", "тры", "четыре"], gaps=[0.12, 0.02, 0.12])   # third word misheard
     out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS)
     assert stats["marks"] == 2 and stats["located"] == 1 and stats["extended"] == 1
     assert match_ratio(tokenize(text), timed) == pytest.approx(0.75)
@@ -207,7 +204,7 @@ def test_inserted_pauses_carry_room_tone_not_digital_silence() -> None:
     from bot.pauses import room_tone
 
     rng = np.random.default_rng(1)
-    wav, timed = speech(["раз", "два", "три"], gaps=[0.02, 0.02])
+    wav, timed = speech(["раз", "два", "три"], gaps=[0.12, 0.02])
     wav = wav + 0.003 * rng.standard_normal(len(wav)).astype(np.float32)   # faint room background
     out, stats = enforce_pauses(wav, SR, "раз, два три", timed, SETTINGS)
     assert stats["extended"] == 1
@@ -224,21 +221,6 @@ def test_inserted_pauses_carry_room_tone_not_digital_silence() -> None:
     assert np.array_equal(room_tone(np.zeros(SR, np.float32), SR, 100), np.zeros(100, np.float32))
 
 
-def test_listening_check() -> None:
-    text = "Статика — это про вещи, которые не двигаются."
-    assert listening_check(text, "Статика это про вещи которые не двигаются")["ok"]
-    clipped = listening_check(text, "татика это про вещи которые не двигаются")
-    assert not clipped["first"] and not clipped["ok"]              # first sound lost
-    cut = listening_check(text, "Статика это про вещи которые не")
-    assert not cut["last"] and not cut["ok"]                       # ending cut off
-    repeated = listening_check(text, "Статика это это это про вещи которые не двигаются")
-    assert repeated["extra"] == 2 and not repeated["ok"]           # a word repeated
-    assert not listening_check(text, "совсем другие слова здесь звучат сейчас")["ok"]
-    assert listening_check("Да.", "нет")["ok"]                     # too short to judge
-    edge = "А это уже второй абзац, и перед ним пауза."
-    assert listening_check(edge, "это уже второй абзац и перед ним пауза")["ok"]   # a dropped "а" is not a defect
-
-
 def test_soft_sounds_at_the_edges_survive_trimming() -> None:
     wav, _ = speech(["раз"], gaps=[])
     soft = 0.012 * np.random.default_rng(3).standard_normal(int(0.12 * SR)).astype(np.float32)   # a quiet "с"
@@ -246,17 +228,6 @@ def test_soft_sounds_at_the_edges_survive_trimming() -> None:
     trimmed = trim_silence(padded, SR)
     lost = len(padded) - SR - len(trimmed)
     assert lost < 0.03 * SR                                        # the soft onset is still there
-
-
-def test_precise_boundaries_keep_the_cut_between_the_words() -> None:
-    text = "раз, два"
-    wav, timed = speech(["раз", "два"], gaps=[0.0])                # fused words: the cut goes through sound
-    out, stats = enforce_pauses(wav, SR, text, timed, SETTINGS, boundary_slack=0.02)
-    assert stats["extended"] == 1
-    silent = np.flatnonzero(np.abs(out) < 1e-6)
-    inside = silent[(silent > 0.15 * SR) & (silent < len(out) - 0.15 * SR)]
-    boundary = timed[0].end
-    assert abs(inside[0] / SR - boundary) <= 0.04                  # within the allowed slack of the boundary
 
 
 def test_dead_silent_edges_get_the_background_of_the_clip() -> None:
@@ -437,27 +408,31 @@ def _longest_silence(wav: np.ndarray, start: float, end: float, sr: int = SR) ->
     return best / sr
 
 
-def test_pause_goes_between_the_words_not_into_the_stop_inside_the_next_one() -> None:
-    # "текст: рассказ, урок": no pause after the colon, and inside "рассказ" the usual short
-    # silence before "к". The pause belongs after "текст", not inside "рассказ".
+def test_stop_inside_a_word_is_never_stretched() -> None:
+    # "текст: рассказ, урок": the voice does not stop at the colon, and inside "рассказ" there
+    # is the usual short silence before "к". Nothing may be added there ("рас…сказ").
     wav = np.concatenate([_tone(0.5), _tone(0.2), _silence(0.05), _tone(0.25), _silence(0.3), _tone(0.4)])
     words = [TimedWord(0.0, 0.5, "текст:"), TimedWord(0.5, 1.0, "рассказ,"), TimedWord(1.3, 1.7, "урок")]
     out, stats = enforce_pauses(wav, SR, "текст: рассказ, урок", words, PauseSettings(comma=0.24), boundary_slack=0.02)
-    added = (len(out) - len(wav)) / SR
-    assert stats["extended"] == 1 and added == pytest.approx(0.24, abs=0.03)
-    assert _longest_silence(out, 0.4, 0.8) >= 0.2                       # the pause is where "текст" ends
-    assert _longest_silence(out, 0.8, 0.5 + added + 0.5) == pytest.approx(0.05, abs=0.01)   # "рассказ" is intact
-    assert silence_inside_words(out, SR, [(0.0, 0.5), (0.5 + added, 1.0 + added)]) < 0.1
-
-
-def test_pause_does_not_go_into_the_stop_inside_the_word_before_it() -> None:
-    # "скорость, равную нулю": the short silence before "т" in the second half of "скорость"
+    assert stats["extended"] == 0 and stats["fluent"] == 1 and np.array_equal(out, wav)
+    # the same when the stop is in the second half of the word before the mark ("скорость, равную")
     wav = np.concatenate([_tone(0.3), _silence(0.05), _tone(0.15), _tone(0.5), _silence(0.3), _tone(0.4)])
     words = [TimedWord(0.0, 0.5, "скорость,"), TimedWord(0.5, 1.0, "равную"), TimedWord(1.3, 1.7, "нулю")]
     out, stats = enforce_pauses(wav, SR, "скорость, равную нулю", words, PauseSettings(comma=0.24), boundary_slack=0.02)
-    assert stats["extended"] == 1
-    assert _longest_silence(out, 0.0, 0.45) == pytest.approx(0.05, abs=0.01)       # the word is left as it was
-    assert _longest_silence(out, 0.45, 0.85) >= 0.2                     # the pause follows it
+    assert np.array_equal(out, wav)
+
+
+def test_pause_is_lengthened_between_the_words_and_the_word_after_it_is_intact() -> None:
+    # a short real pause after the colon, and a stop before "к" inside the next word
+    wav = np.concatenate([_tone(0.5), _silence(0.12), _tone(0.2), _silence(0.05), _tone(0.25), _silence(0.3), _tone(0.4)])
+    words = [TimedWord(0.0, 0.5, "текст:"), TimedWord(0.62, 1.12, "рассказ,"), TimedWord(1.42, 1.82, "урок")]
+    out, stats = enforce_pauses(wav, SR, "текст: рассказ, урок", words, PauseSettings(comma=0.24), boundary_slack=0.02)
+    added = (len(out) - len(wav)) / SR
+    assert stats["extended"] == 1 and added == pytest.approx(0.12, abs=0.03)
+    assert _longest_silence(out, 0.45, 0.8) >= 0.22                     # the pause after "текст" is longer now
+    start = int(0.62 * SR)
+    assert np.array_equal(out[start + len(out) - len(wav):], wav[start:])           # "рассказ" and the rest: as they were
+    assert silence_inside_words(out, SR, [(0.0, 0.5), (0.62 + added, 1.12 + added)]) < 0.1
 
 
 def test_pause_the_model_made_is_measured_in_full() -> None:
@@ -468,6 +443,18 @@ def test_pause_the_model_made_is_measured_in_full() -> None:
     assert stats["extended"] == 0 and len(out) == len(wav)              # long enough already: nothing is added
 
 
+def test_pause_before_a_word_that_begins_softly_stays_before_it() -> None:
+    # ", что": a real pause, then a quiet "ш", the stop before "т", the vowel. The silence runs
+    # on into the word, but what is added must lie before the word's first sound.
+    soft = 0.004 * np.sin(2 * np.pi * 3000 * np.arange(int(0.06 * SR)) / SR).astype(np.float32)   # "ш": -34 dB
+    wav = np.concatenate([_tone(0.5), _silence(0.11), soft, _silence(0.07), _tone(0.15), _tone(0.4)])
+    words = [TimedWord(0.0, 0.5, "знаю,"), TimedWord(0.61, 0.89, "что"), TimedWord(0.89, 1.29, "дальше")]
+    out, stats = enforce_pauses(wav, SR, "знаю, что дальше", words, PauseSettings(comma=0.4), boundary_slack=0.02)
+    assert stats["extended"] == 1
+    word_start = int(0.61 * SR)
+    assert np.array_equal(out[word_start + len(out) - len(wav) + int(0.03 * SR):], wav[word_start + int(0.03 * SR):])
+
+
 def test_silence_inside_a_word_is_measured() -> None:
     wav = np.concatenate([_tone(0.3), _silence(0.18), _tone(0.3), _silence(0.4), _tone(0.3)])
     assert silence_inside_words(wav, SR, [(0.0, 0.78), (1.18, 1.48)]) == pytest.approx(0.18, abs=0.03)
@@ -476,44 +463,9 @@ def test_silence_inside_a_word_is_measured() -> None:
     assert silence_inside_words(np.zeros(100, dtype=np.float32), SR, [(0.0, 1.0)]) == 0.0
 
 
-def test_pause_stays_before_a_word_that_begins_softly() -> None:
-    # ", что": a quiet "ш", the stop before "т", then the vowel. The silence at the comma runs
-    # on into the word, but the pause must not be made in the middle of it.
-    soft = 0.01 * np.sin(2 * np.pi * 3000 * np.arange(int(0.06 * SR)) / SR).astype(np.float32)   # "ш": -26 dB
-    wav = np.concatenate([_tone(0.5), _silence(0.03), soft, _silence(0.07), _tone(0.15), _tone(0.4)])
-    words = [TimedWord(0.0, 0.5, "знаю,"), TimedWord(0.53, 0.81, "что"), TimedWord(0.81, 1.21, "дальше")]
-    out, stats = enforce_pauses(wav, SR, "знаю, что дальше", words, PauseSettings(comma=0.24), boundary_slack=0.02)
-    assert stats["extended"] == 1
-    added = (len(out) - len(wav)) / SR
-    assert 0.05 <= added <= 0.24                         # the silence that was there counts
-    # everything added lies before the word: from its first sound on, the clip is as it was
-    word_start = int(0.53 * SR)
-    assert np.array_equal(out[word_start + len(out) - len(wav) + int(0.03 * SR):], wav[word_start + int(0.03 * SR):])
-
-
-def _hiss(seconds: float, level: float = 0.1, sr: int = SR) -> np.ndarray:
-    """A "ш"-like sound: noise with nothing below 2 kHz."""
-    rng = np.random.default_rng(3)
-    spectrum = np.fft.rfft(rng.standard_normal(int(seconds * sr)))
-    spectrum[: int(2000 * seconds)] = 0
-    noise = np.fft.irfft(spectrum, int(seconds * sr))
-    return (level * noise / np.abs(noise).max()).astype(np.float32)
-
-
-def test_running_speech_is_cut_where_one_sound_gives_way_to_the_next() -> None:
-    # "то, что" said without a stop: the vowel of "то" runs straight into the "ш" of "что".
-    # The alignment hears the vowel until 0.50 and the "ш" from 0.60; the joint is at 0.55.
-    wav = np.concatenate([_tone(0.55), _hiss(0.15), _silence(0.05), _tone(0.2), _tone(0.3)])
-    words = [TimedWord(0.3, 0.50, "то,"), TimedWord(0.60, 0.95, "что"), TimedWord(0.95, 1.25, "нужно")]
-    planned, stats = plan_pauses(wav, SR, "то, что нужно", words, PauseSettings(comma=0.24), boundary_slack=0.02)
-    assert stats["extended"] == 1 and len(planned) == 1 and planned[0].through_sound
-    assert planned[0].position / SR == pytest.approx(0.55, abs=0.015)       # not the quietest spot: the joint
-    assert planned[0].samples == int(0.24 * SR)
-
-
 def test_pause_between_two_words_passes_the_check_and_one_inside_a_word_does_not() -> None:
     between = PauseInsert(position=int(0.50 * SR), samples=int(0.24 * SR))
-    inside = PauseInsert(position=int(1.00 * SR), samples=int(0.24 * SR), through_sound=True)
+    inside = PauseInsert(position=int(1.00 * SR), samples=int(0.24 * SR))
     # the clip with both pauses in it, as a fresh alignment sees it: the second word begins
     # right after the first pause, the third one has the second pause in the middle of it
     spans = [(0.0, 0.50), (0.74, 1.10), (1.15, 1.80)]

@@ -230,6 +230,7 @@ ABRUPT_END_DB = -20.0        # a clip whose last 30 ms are louder than this next
 CUT_OFF_END_DB = -10.0       # ...and louder than this: it stops in the middle of a sound
 STILL_SOUNDING_DB = -30.0    # ...and one whose last 10 ms are louder than this gets a short fade-out
 QUIET_END_DB = -35.0         # below this (next to the speech) a word has died away
+MIN_PAUSE = 0.1              # seconds of silence between two words that make a pause (a "к" closes for less)
 
 
 @dataclass(frozen=True)
@@ -433,34 +434,10 @@ def match_ratio(tokens: list[Token], words: list[TimedWord]) -> float:
 
 @dataclass(frozen=True)
 class PauseInsert:
-    """Silence to add at one punctuation mark: ``samples`` of it at ``position`` of the clip.
-    ``through_sound`` — the speech does not stop there, so the clip is cut between two sounds."""
+    """Silence to add at one punctuation mark: ``samples`` of it at ``position`` of the clip."""
 
     position: int
     samples: int
-    through_sound: bool = False
-
-
-def _sound_change(wav: np.ndarray, sr: int, start: float, end: float) -> float:
-    """The moment between ``start`` and ``end`` (seconds) where one sound gives way to the
-    next: where the spectrum just before differs most from the spectrum just after."""
-    n_fft, step = 512, max(1, int(0.005 * sr))
-    lo = max(0, int(start * sr) - 4 * step - n_fft // 2)
-    hi = min(len(wav), int(end * sr) + 4 * step + n_fft // 2)
-    middle = (start + end) / 2
-    if hi - lo < n_fft + 8 * step:
-        return middle
-    frames = np.lib.stride_tricks.sliding_window_view(wav[lo:hi], n_fft)[::step] * np.hanning(n_fft)
-    magnitude = np.abs(np.fft.rfft(frames, axis=1))
-    spectra = np.log(magnitude + 1e-3 * float(magnitude.max()) + 1e-9)
-    times = (lo + np.arange(len(spectra)) * step + n_fft // 2) / sr
-    best, best_time = -1.0, middle
-    for t in range(3, len(spectra) - 3):
-        if start <= times[t] <= end:
-            change = float(np.linalg.norm(spectra[t - 3 : t].mean(axis=0) - spectra[t + 1 : t + 4].mean(axis=0)))
-            if change > best:
-                best, best_time = change, float(times[t])
-    return best_time
 
 
 def plan_pauses(
@@ -471,7 +448,15 @@ def plan_pauses(
     settings: PauseSettings,
     boundary_slack: float = 0.12,
 ) -> tuple[list[PauseInsert], dict]:
-    """Where the pauses after punctuated words are shorter than configured, and by how much.
+    """Where the voice paused at a punctuation mark for less than configured, and by how much.
+
+    Only a pause the voice made itself is lengthened: a silence of at least MIN_PAUSE between
+    the two words. Where it read on without stopping ("то, что нам нужно"), the speech is
+    left as it is. Running speech used to be cut at such marks and a pause put into the cut,
+    and it was heard as the voice breaking off: before a real pause a voice dies away (in
+    150 ms at the median, measured on 272 pauses of people reading), and only 1% of real
+    pauses begin within 25 ms of loud speech. In a 21-minute voiceover made with the cuts,
+    37% of the 432 comma pauses did — 161 abrupt stops.
 
     A pause is looked for only between the two words: from where the last sound of one
     appears to where the first sound of the next does, give or take ``boundary_slack`` (the
@@ -479,19 +464,16 @@ def plan_pauses(
     further, into the words themselves, finds the short silence before a "к", "т" or "п"
     inside a word, and stretching that gives "рас…сказ" — heard as a stutter.
 
-    A silence that is there is lengthened. Where the speech does not stop at all ("то, что"),
-    the clip is cut where one word's last sound gives way to the next word's first
-    (``through_sound``); the caller should check such a cut, see ``inserts_inside_words``.
-
     Returns the insertions and statistics: punctuation marks in the text, how many were
-    located and how many get a longer pause (``extended``, ``added_s`` seconds in total).
+    located, how many get a longer pause (``extended``, ``added_s`` seconds in total) and how
+    many were read without a stop (``fluent``).
     """
     hop = 0.01
     tokens = tokenize(text)
     words = [w for w in words if _norm(w.text)]
     mapping = align(tokens, words)
     env = rms_envelope(wav, sr, hop)
-    stats = {"marks": sum(1 for t in tokens if t.pause_kind), "located": 0, "extended": 0, "added_s": 0.0}
+    stats = {"marks": sum(1 for t in tokens if t.pause_kind), "located": 0, "extended": 0, "fluent": 0, "added_s": 0.0}
     inserts: list[PauseInsert] = []
     if len(env) == 0 or not mapping:
         return inserts, stats
@@ -507,45 +489,35 @@ def plan_pauses(
         lo = min(len(env) - 1, max(0, int((this.end - boundary_slack) / hop)))
         hi = min(len(env), max(lo + 1, int((nxt.start + boundary_slack) / hop) + 1))
         run_start, run_len = _longest_quiet_run(env, lo, hi, silent)
-        if run_len:
-            # The pause may be longer than the gap between the timings: count all of it. The
-            # silence is added in the part that lies between the words.
-            first, last = run_start, run_start + run_len
-            while first > 0 and env[first - 1] < silent:
-                first -= 1
-            while last < len(env) and env[last] < silent:
-                last += 1
-            existing = (last - first) * hop
-            if existing >= target:
-                continue
-            position, through_sound = int(((run_start + run_len // 2) * hop + 0.01) * sr), False
-        else:
-            existing = 0.0
-            gap = (this.end, nxt.start) if nxt.start - this.end >= 0.03 else (this.end - boundary_slack, nxt.start + boundary_slack)
-            position, through_sound = int(_sound_change(wav, sr, max(0.0, gap[0]), gap[1]) * sr), True
-        inserts.append(PauseInsert(min(len(wav), max(0, position)), int((target - existing) * sr), through_sound))
+        # The pause may be longer than the gap between the timings: count all of it. The
+        # silence is added in the part that lies between the words.
+        first, last = run_start, run_start + run_len
+        while run_len and first > 0 and env[first - 1] < silent:
+            first -= 1
+        while run_len and last < len(env) and env[last] < silent:
+            last += 1
+        existing = (last - first) * hop
+        if existing < MIN_PAUSE:
+            stats["fluent"] += 1                        # no stop here, or only the closure of a "к" or "т"
+            continue
+        if existing >= target:
+            continue
+        position = int(((run_start + run_len // 2) * hop + 0.01) * sr)
+        inserts.append(PauseInsert(min(len(wav), max(0, position)), int((target - existing) * sr)))
         stats["extended"] += 1
         stats["added_s"] += target - existing
     stats["added_s"] = round(stats["added_s"], 2)
     return inserts, stats
 
 
-def add_pauses(
-    wav: np.ndarray, sr: int, inserts: list[PauseInsert], room: Room | None = None, fade: float = 0.012
-) -> np.ndarray:
+def add_pauses(wav: np.ndarray, sr: int, inserts: list[PauseInsert], room: Room | None = None) -> np.ndarray:
     """The clip with the planned silences in it, filled with the room's own background."""
     if not inserts:
         return wav
     out = wav.astype(np.float32, copy=True)
-    fade_n = max(1, int(fade * sr))
     for k, insert in enumerate(sorted(inserts, key=lambda i: i.position, reverse=True)):
-        left, right = out[: insert.position].copy(), out[insert.position :].copy()
-        if insert.through_sound:                        # soften the cut so that it does not click
-            n = min(fade_n, len(left), len(right))
-            if n:
-                left[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)
-                right[:n] *= np.linspace(0.0, 1.0, n, dtype=np.float32)
-        out = np.concatenate([left, room_tone(wav, sr, insert.samples, seed=k, room=room), right])
+        tone = room_tone(wav, sr, insert.samples, seed=k, room=room)
+        out = np.concatenate([out[: insert.position], tone, out[insert.position :]])
     return out
 
 
@@ -577,8 +549,8 @@ def enforce_pauses(
     boundary_slack: float = 0.12,
     room: Room | None = None,
 ) -> tuple[np.ndarray, dict]:
-    """Lengthen the pauses after punctuated words to at least the configured duration
-    (see ``plan_pauses``). Returns the new waveform and the statistics."""
+    """Lengthen the pauses the voice made after punctuated words to at least the configured
+    duration (see ``plan_pauses``). Returns the new waveform and the statistics."""
     inserts, stats = plan_pauses(wav, sr, text, words, settings, boundary_slack)
     return add_pauses(wav, sr, inserts, room), stats
 
@@ -621,27 +593,3 @@ def measure_pauses(wav: np.ndarray, sr: int, text: str, words: list[TimedWord]) 
         hi = min(len(env), int(((words[wi + 1].start + words[wi + 1].end) / 2) / hop) + 1)
         result.append((token.pause_kind, _longest_quiet_run(env, lo, hi, thr)[1] * hop))
     return result
-
-
-def listening_check(text: str, heard: str) -> dict:
-    """Compare what should have been said with what a speech recogniser heard.
-
-    Returns ``ratio`` (share of the text's words heard, in order), whether the ``first`` and
-    ``last`` words were heard (generation artefacts usually clip an edge), ``extra`` (how many
-    more words were heard than written — a repeated word) and an overall ``ok``.
-    """
-    want = [t.norm for t in tokenize(text + " конец")[:-1]]        # keep the real last word
-    got = [w for w in (_norm(x) for x in heard.split()) if w]
-    if len(want) < 3:
-        return {"ratio": 1.0, "first": True, "last": True, "extra": 0, "ok": True}
-    matcher = difflib.SequenceMatcher(a=want, b=got, autojunk=False)
-    matched = {block.a + k for block in matcher.get_matching_blocks() for k in range(block.size)}
-    ratio = len(matched) / len(want)
-    # A recogniser often drops a one- or two-letter word ("а", "и", "но") at an edge; judge the
-    # edges by the first and last word that is long enough to be heard reliably.
-    long_words = [k for k, word in enumerate(want) if len(word) >= 3]
-    first = long_words[0] in matched if long_words else True
-    last = long_words[-1] in matched if long_words else True
-    extra = max(0, len(got) - len(want))
-    ok = ratio >= 0.7 and first and last and extra <= 1
-    return {"ratio": round(ratio, 2), "first": first, "last": last, "extra": extra, "ok": ok}

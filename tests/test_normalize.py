@@ -16,7 +16,7 @@ from bot.normalize import normalize, number_to_words, spell_letters, translitera
         ("0", "ноль"),
         ("3,5", "три целых пять десятых"),
         ("3.5", "три целых пять десятых"),
-        ("007", "ноль ноль семь"),                                  # codes are read digit by digit
+        ("007", "ноль-ноль-семь"),                                  # codes are read digit by digit
     ],
 )
 def test_numbers(raw: str, spoken: str) -> None:
@@ -24,7 +24,23 @@ def test_numbers(raw: str, spoken: str) -> None:
 
 
 def test_long_digit_strings_are_read_digit_by_digit() -> None:
-    assert number_to_words("89161234567890").split()[:3] == ["восемь", "девять", "один"]
+    assert number_to_words("89161234567890").split("-")[:3] == ["восемь", "девять", "один"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "spoken"),
+    [
+        # rows of a table are dictated digit by digit; with hyphens the voice does not drop a repeated word
+        ("0 0 — 0, 0 1 — 0, 1 1 — 1.", "ноль-ноль — ноль, ноль-один — ноль, один-один — один."),
+        ("И 1 2 3 4 5.", "И один-два-три-четыре-пять."),
+        ("000, 001, 010 и так до 111.", "ноль-ноль-ноль, ноль-ноль-один, ноль-один-ноль и так до один-один-один."),
+        ("Всего 111 вариантов и 10 строк.", "Всего сто одиннадцать вариантов и десять строк."),
+        ("0,5 и 1,25, а ещё 3 4 раза", "ноль целых пять десятых и одна целая двадцать пять сотых, а ещё три-четыре раза"),
+        ("В 9 классе 30 учеников.", "В девять классе тридцать учеников."),
+    ],
+)
+def test_rows_of_digits(raw: str, spoken: str) -> None:
+    assert normalize(raw) == spoken
 
 
 def test_letters_and_transliteration() -> None:
@@ -87,6 +103,11 @@ def test_every_known_word_has_one_stress_at_most() -> None:
         ("Black Friday: New collection", "блэк фр+айдей: нью кол+экшн"),
         ("MP3, 4K, 5G", "эм пи три, четыре кей, пять джи"),
         ("HTML и CSS", "эйч ти эм эл и си эс эс"),
+        # words of logic are words even in capitals, not letters to spell out
+        ("NAND — это AND, а потом NOT.", "нэнд — это энд, а потом нот."),
+        ("NOR — это OR, а потом NOT; XOR — исключающее ИЛИ.", "нор — это ор, а потом нот; ксор — исключающее ИЛИ."),
+        ("Первый гейт: P = A OR B.", "Первый гейт: пи равно эй ор би."),
+        ("USB и TV", "ю эс би и ти ви"),
         ("В 9 классе 30 учеников.", "В девять классе тридцать учеников."),
     ],
 )

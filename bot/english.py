@@ -65,6 +65,9 @@ KNOWN = {
     "no": "ноу", "wow": "вау", "cool": "кул", "super": "с+упер", "top": "топ", "vip": "вип",
     "new": "нью", "news": "ньюс", "the": "зе", "and": "энд", "of": "оф", "for": "фо", "to": "ту",
     "in": "ин", "on": "он", "is": "из", "it": "ит", "you": "ю", "my": "май", "we": "ви",
+    # words of logic and code: in capitals they are still words ("NOT" is "нот", not "эн оу ти")
+    "or": "ор", "not": "нот", "nor": "нор", "xor": "ксор", "nand": "нэнд", "xnor": "экс-нор",
+    "if": "иф", "end": "энд",
     "love": "лав", "like": "лайк", "story": "ст+ори", "stories": "ст+орис", "live": "лайв",
     "video": "в+идео", "audio": "+аудио", "photo": "ф+ото", "film": "филм", "music": "мь+юзик",
     "sale": "сейл", "black": "блэк", "friday": "фр+айдей", "weekend": "уик+енд", "sorry": "с+орри",
