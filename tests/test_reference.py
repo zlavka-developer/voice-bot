@@ -157,3 +157,38 @@ def test_repeated_words_reject_the_take() -> None:
 
 def test_word_said_with_a_stop_in_the_middle_rejects_the_take() -> None:
     assert not judge(HEARD, GOOD, cut_off=False, hesitates=True)[0]      # every letter is there, yet it stutters
+
+
+def test_sentence_whose_last_sound_is_not_there_is_cut_short() -> None:
+    # every word scores well enough, but the clip stops before the very last sound: more time is needed
+    assert judge({**HEARD, "last_sound": -11.0}, GOOD, cut_off=False) == (False, True)
+    assert judge({**HEARD, "last_sound": -2.0}, GOOD, cut_off=False) == (True, False)
+
+
+class _Vocoder:
+    """Stands in for the vocoder: every frame becomes HOP_LENGTH samples as loud as the frame."""
+
+    def decode(self, mel):                                   # (1, mels, frames) -> (1, samples)
+        import torch
+
+        return torch.exp(mel.mean(dim=1)).repeat_interleave(HOP_LENGTH, dim=1)
+
+
+def test_last_sound_rings_out_and_the_rest_is_untouched(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np
+    import torch
+
+    from bot import tts_worker as worker
+
+    frames, context = 40, 4
+    mel = torch.full((1, 100, frames), -2.0)                 # a clip that stops at full strength
+    monkeypatch.setattr(worker, "_vocoder", _Vocoder())
+    monkeypatch.setattr(worker, "_last_take", {"mel": mel, "context": context, "scale": 0.5})
+    rung = worker._ring_out()
+    body = (frames - context) * HOP_LENGTH
+    assert len(rung) == body + worker.RING_OUT_FRAMES * HOP_LENGTH
+    assert np.allclose(rung[:body], 0.5 * np.exp(-2.0))      # what was there is as it was (and as loud)
+    tail = rung[body:].reshape(-1, HOP_LENGTH)[:, 0]
+    assert np.all(np.diff(tail) < 0)                         # then it only gets quieter...
+    assert 20 * np.log10(tail[-1] / rung[body - 1]) < -35    # ...down to silence
+    assert 20 * np.log10(tail[3] / rung[body - 1]) == pytest.approx(-4 * worker.RING_OUT_DB_PER_FRAME, abs=0.1)

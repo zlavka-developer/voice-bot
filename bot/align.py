@@ -76,19 +76,10 @@ def letters_only(word: str, vocab: dict[str, int]) -> str:
     return "".join(ch for ch in word if ch in vocab and ch != WORD_DELIMITER)
 
 
-def align_words(
-    log_probs: np.ndarray, vocab: dict[str, int], text: str, seconds: float, blank: int = 0
-) -> list[tuple[str, float, float, float]] | None:
-    """(word, start, end, score) for every word of ``text`` that has letters the model knows.
-
-    ``start`` is where the word's first sound appears and ``end`` where its last one does (in
-    seconds); the true boundary between two words lies between one word's ``end`` and the next
-    one's ``start``. ``score`` says how clearly the word's letters are heard: about 0 for a
-    clean word, strongly negative (below -2) when the word is garbled or missing.
-    """
+def _spell(text: str, vocab: dict[str, int]) -> tuple[list[str], list[int], list[int]]:
+    """The words of ``text`` the model can spell, their letters as tokens (with word delimiters
+    between the words) and, for every token, the index of its word (-1 for a delimiter)."""
     raw_words = [w for w in re.split(r"\s+", text) if letters_only(w, vocab)]
-    if not raw_words:
-        return []
     tokens: list[int] = []
     owner: list[int] = []
     delimiter = vocab.get(WORD_DELIMITER)
@@ -99,6 +90,34 @@ def align_words(
         for ch in letters_only(word, vocab):
             tokens.append(vocab[ch])
             owner.append(index)
+    return raw_words, tokens, owner
+
+
+def last_sound_score(log_probs: np.ndarray, vocab: dict[str, int], text: str, blank: int = 0) -> float:
+    """How clearly the very last sound of ``text`` is heard: about 0 when it is there, strongly
+    negative when the clip stops before it. (A word's own score is the mean over its letters,
+    so one missing sound at the end of a long word hardly moves it.)"""
+    _, tokens, _ = _spell(text, vocab)
+    spans = ctc_align(log_probs, tokens, blank) if tokens else None
+    if not spans:
+        return 0.0
+    first, last = spans[-1]
+    return float(log_probs[first:last, tokens[-1]].max())
+
+
+def align_words(
+    log_probs: np.ndarray, vocab: dict[str, int], text: str, seconds: float, blank: int = 0
+) -> list[tuple[str, float, float, float]] | None:
+    """(word, start, end, score) for every word of ``text`` that has letters the model knows.
+
+    ``start`` is where the word's first sound appears and ``end`` where its last one does (in
+    seconds); the true boundary between two words lies between one word's ``end`` and the next
+    one's ``start``. ``score`` says how clearly the word's letters are heard: about 0 for a
+    clean word, strongly negative (below -2) when the word is garbled or missing.
+    """
+    raw_words, tokens, owner = _spell(text, vocab)
+    if not raw_words:
+        return []
     spans = ctc_align(log_probs, tokens, blank)
     if spans is None:
         return None

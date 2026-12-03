@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from bot.align import acoustic_check, align_words, ctc_align, heard_letters, letter_check, letters_only
+from bot.align import acoustic_check, align_words, ctc_align, heard_letters, last_sound_score, letter_check, letters_only
 
 VOCAB = {"<pad>": 0, "|": 1, "а": 2, "б": 3, "в": 4, "д": 5, "е": 6, "о": 7}
 
@@ -136,3 +136,14 @@ def test_terms_and_digits_are_compared_by_sound() -> None:
     assert letter_check("нэнд — это энд, а потом нот.", "нэнд это энд а потом нот", RU)["ok"]
     assert letter_check("ноль ноль ноль, ноль один ноль", "ноль ноль ноль ноль один ноль", RU)["ok"]
     assert letter_check("", "что угодно", RU)["ok"]                    # nothing to say: nothing to check
+
+
+def test_last_sound_is_scored_on_its_own() -> None:
+    whole = spoken("по порядку", RU)
+    assert last_sound_score(whole, RU, "по порядку.", RU["<pad>"]) > -0.1
+    # the clip stops before the final "у": the word as a whole still scores well, its last sound does not
+    cut_short = whole[:-3]
+    words = align_words(cut_short, RU, "по порядку.", 1.0, blank=RU["<pad>"])
+    assert words is not None and words[-1][3] > -4.0
+    assert last_sound_score(cut_short, RU, "по порядку.", RU["<pad>"]) < -8.0
+    assert last_sound_score(whole, RU, "...", RU["<pad>"]) == 0.0          # nothing to say: nothing to miss

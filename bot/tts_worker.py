@@ -55,10 +55,22 @@ PITCH_PROBES = (
 )
 INNER_SENTENCE_BONUS = 0.4   # seconds of extra time per sentence end inside a unit
 VOCODER_CONTEXT_FRAMES = 24  # reference frames (~0.25 s) decoded before the new speech, then cut off
+# The model is given a fixed length and often runs out of it while the sentence's last sound is
+# still at full strength — above all when the sentence ends in a vowel ("баллы", "равно эй").
+# Such a clip is decoded once more with the last sound going on and dying away, as a voice does
+# before a pause: by 2.5 dB every 11 ms, that is from loud to silent in about 0.1 s (people:
+# 0.15 s at the median).
+RING_OUT_FRAMES = 16
+RING_OUT_DB_PER_FRAME = 2.5
+MEL_FLOOR = -11.5            # log of the quietest value the vocoder's input takes
+STILL_SOUNDING_DB = -25.0    # an end louder than this (next to the speech) has not died away: 11 of 42 first takes
+RING_OUT_WITHIN = 0.3        # ...and is the last word's own sound when that word was heard this close to the end
+LAST_SOUND_SCORE = -8.0      # the sentence's last sound scored below this is not there (people: 1 recording in 120)
 WHISPER_LANGUAGES = {"ru", "en", "uk", "be", "kk", "de", "fr", "es", "it"}
 
 _model: Any = None
 _vocoder: Any = None
+_last_take: dict = {}        # what the vocoder was given for the latest take (see _ring_out)
 _whisper: Any = None
 _whisper_dir: str = ""
 _aligner: Any = None
@@ -267,7 +279,7 @@ def _listen(wav_24k: Any, spoken_text: str) -> tuple[list | None, dict]:
       missing, what was added or said twice, whether the edges are in place."""
     import torch
 
-    from .align import align_words, heard_letters, letter_check
+    from .align import align_words, heard_letters, last_sound_score, letter_check
 
     model, vocab = _get_aligner()
     audio = _to_16k(wav_24k)
@@ -276,7 +288,9 @@ def _listen(wav_24k: Any, spoken_text: str) -> tuple[list | None, dict]:
         log_probs = torch.log_softmax(model(torch.from_numpy(audio)[None]).logits[0], dim=-1).numpy()
     blank = vocab.get("<pad>", 0)
     aligned = align_words(log_probs, vocab, spoken_text, len(audio) / 16000, blank=blank)
-    return aligned, letter_check(spoken_text, heard_letters(log_probs, vocab, blank), vocab)
+    heard = letter_check(spoken_text, heard_letters(log_probs, vocab, blank), vocab)
+    heard["last_sound"] = round(last_sound_score(log_probs, vocab, spoken_text, blank), 1)
+    return aligned, heard
 
 
 def _align(wav_24k: Any, spoken_text: str) -> list | None:
@@ -529,9 +543,26 @@ def _synthesize(voice: dict, marked_text: str, speed: float, seed: int, steps: i
         context = min(VOCODER_CONTEXT_FRAMES, ref_frames)
         mel = generated.to(torch.float32)[:, ref_frames - context :, :].permute(0, 2, 1)
         wav = _vocoder.decode(mel).squeeze(0).numpy()[context * HOP_LENGTH :]
-    if 0 < rms < TARGET_RMS:
-        wav = wav * rms / TARGET_RMS
-    return wav
+    scale = rms / TARGET_RMS if 0 < rms < TARGET_RMS else 1.0
+    _last_take.update(mel=mel, context=context, scale=scale)
+    return wav * scale
+
+
+def _ring_out() -> Any:
+    """The latest take once more, with its last sound left to die away instead of stopping
+    where the clip ends. The sound itself is not changed: the vocoder is given the same
+    frames, followed by the last of them growing quieter."""
+    import math
+
+    import torch
+
+    mel, context = _last_take["mel"], _last_take["context"]
+    quieter = torch.arange(1, RING_OUT_FRAMES + 1, dtype=mel.dtype) * (RING_OUT_DB_PER_FRAME * math.log(10) / 20)
+    last = mel[:, :, -3:].mean(dim=2, keepdim=True)          # the sound the clip stops on
+    tail = torch.clamp(last - quieter.view(1, 1, -1), min=MEL_FLOOR)
+    with torch.inference_mode():
+        wav = _vocoder.decode(torch.cat([mel, tail], dim=2)).squeeze(0).numpy()[context * HOP_LENGTH :]
+    return wav * _last_take["scale"]
 
 
 def _take(voice: dict, marked: str, plain: str, speed: float, seed: int, steps: int | None = None) -> dict:
@@ -542,16 +573,20 @@ def _take(voice: dict, marked: str, plain: str, speed: float, seed: int, steps: 
 
     wav = _synthesize(voice, marked, speed, seed=seed, steps=steps)
     audible = len(wav) > SAMPLE_RATE // 2
-    nothing = {"ratio": 0.0, "first": False, "last": False, "extra": 0, "ok": False}
+    nothing = {"ratio": 0.0, "first": False, "last": False, "extra": 0, "ok": False, "last_sound": -99.0}
     aligned, heard = _listen(wav, plain) if audible else (None, nothing)       # nothing repeated or added?
     end_db = end_level_db(wav, SAMPLE_RATE) if audible else 0.0
-    if aligned and end_db > ABRUPT_END_DB:
+    if aligned and end_db > STILL_SOUNDING_DB:
         # Something still sounds at the very end. If the last word had died away before it,
-        # it is an added sound: cut it off.
+        # it is an added sound: cut it off. If the last word was heard right at the end, it
+        # is that word's own last sound, stopped by the end of the clip: let it ring out.
         shorter = drop_trailing_sound(wav, SAMPLE_RATE, aligned[-1][2])
         if len(shorter) > SAMPLE_RATE // 10 and end_level_db(shorter, SAMPLE_RATE) <= ABRUPT_END_DB:
             wav, end_db = shorter, end_level_db(shorter, SAMPLE_RATE)
             heard = _listen(wav, plain)[1]
+        elif len(wav) / SAMPLE_RATE - aligned[-1][2] <= RING_OUT_WITHIN:
+            wav = _ring_out()
+            end_db = end_level_db(wav, SAMPLE_RATE)
     acoustic = acoustic_check(aligned)                       # is every word clearly there?
     # A word said with a stop in the middle ("рас…сказ") has all its letters: only the silence gives it away.
     hole = silence_inside_words(wav, SAMPLE_RATE, [(start, end) for _, start, end, _ in aligned]) if aligned else 0.0
@@ -588,7 +623,7 @@ def judge(heard: dict, acoustic: dict, cut_off: bool, hesitates: bool = False) -
     the middle of a sound (``cut_off``) or have a word with a silence in the middle of it
     (``hesitates``)."""
     first_ok = heard["first"] or acoustic["first"] >= EDGE_WORD_SCORE
-    last_ok = heard["last"] or acoustic["last"] >= EDGE_WORD_SCORE
+    last_ok = (heard["last"] or acoustic["last"] >= EDGE_WORD_SCORE) and heard.get("last_sound", 0.0) >= LAST_SOUND_SCORE
     usable = bool(acoustic["worst"] >= HARD_WORD_SCORE and first_ok and last_ok and not cut_off
                   and not hesitates and heard["extra"] <= MAX_EXTRA_LETTERS and heard["ratio"] >= MIN_LETTER_RATIO)
     return usable, not last_ok
