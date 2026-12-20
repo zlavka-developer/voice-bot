@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import asynccontextmanager
@@ -55,6 +55,7 @@ READY_MARKER = ".download-complete"
 WORKER_MEMORY_SHARE = 0.9      # of the container's memory the worker may hold before it is restarted
 IDLE_CHECK_SECONDS = 30        # how often the idle watchdog looks
 WORKER_STOP_SECONDS = 120      # how long an idle worker is given to exit
+WORKER_ANSWER_SECONDS = 30     # ...and to say which files it has read
 
 ProgressCallback = Callable[[int, int], Awaitable[None]]
 
@@ -179,9 +180,9 @@ class VoiceEngine:
             log.info("Downloading models (~5 GB) into %s …", self.models_dir)
             await asyncio.to_thread(self._download_models)
             log.info("Models downloaded")
-        # The libraries read at start-up (and the models, if they were just downloaded) stay in
-        # the kernel's cache, and the container is billed for it.
-        await self.drop_file_cache()
+        # The code read at start-up (and the models, if they were just downloaded) stays in the
+        # kernel's cache, and the container is billed for it.
+        await self.drop_file_cache(filecache.files_in_use())
 
     def _download_models(self) -> None:
         from huggingface_hub import snapshot_download
@@ -265,11 +266,13 @@ class VoiceEngine:
     async def _unload(self) -> None:
         """Stop the idle worker, wait until it is gone, then drop the files it read from the
         kernel's cache: the models and libraries, ~3 GB, would otherwise stay in the bill for
-        hours. A request that comes meanwhile waits for the worker to exit, then starts a new one."""
+        hours. The code this process has imported since start-up goes with them. A request that
+        comes meanwhile waits for the worker to exit, then starts a new one."""
         async with self._lock:
             executor, self._executor = self._executor, None
             if executor is None:
                 return
+            used = await self._files_in_use(executor)
             log.info("Stopping TTS worker")
             try:
                 await asyncio.wait_for(
@@ -277,14 +280,31 @@ class VoiceEngine:
                 )
             except asyncio.TimeoutError:
                 log.warning("TTS worker did not exit in %d s", WORKER_STOP_SECONDS)
-        await self.drop_file_cache()
+        await self.drop_file_cache([*used, *filecache.files_in_use()])
 
-    async def drop_file_cache(self) -> None:
-        """Drop the models and the program's libraries from the kernel's cache (see ``filecache``).
+    @staticmethod
+    async def _files_in_use(executor: ProcessPoolExecutor) -> list[str]:
+        """The files the worker has read: its libraries and the code of the modules it imported."""
+        loop = asyncio.get_running_loop()
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(executor, filecache.files_in_use), WORKER_ANSWER_SECONDS
+            )
+        except Exception:  # noqa: BLE001 — the models are dropped all the same
+            log.warning("Could not ask the TTS worker which files it has read")
+            return []
+
+    async def drop_file_cache(self, files: Iterable[str] = ()) -> None:
+        """Drop from the kernel's cache the models, ffmpeg and ``files`` (see ``filecache``).
         Never fails: the bot works the same without it, it only costs more."""
+        files = list(files)
+
+        def drop() -> int:
+            return filecache.drop([self.models_dir, *files, *filecache.ffmpeg_files()])
+
         try:
             before = filecache.container_memory_mb()
-            dropped = await asyncio.to_thread(filecache.drop, [self.models_dir, *filecache.program_files()])
+            dropped = await asyncio.to_thread(drop)
             after = filecache.container_memory_mb()
         except Exception:  # noqa: BLE001
             log.exception("Could not drop the file cache")

@@ -10,15 +10,21 @@ and libraries stayed in the bill.
 ``drop`` tells the kernel the files are no longer needed, and their cache is freed at once.
 The kernel leaves alone the pages a running process still has mapped, so this is safe to call
 at any time: it only means the next reader takes the file from disk again.
+
+Only files that were really read are worth telling about: opening any file costs the kernel
+~2 KB of its own memory, charged to the container as well (measured: 28 MB for a walk through
+14,600 library files). So a process lists the files it has used (``files_in_use``) instead of
+whole folders being walked; only the model folder, a few dozen files, is walked.
 """
 
 from __future__ import annotations
 
+import functools
 import os
-import platform
 import shutil
 import stat
-import sysconfig
+import subprocess
+import sys
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
@@ -51,7 +57,7 @@ def drop(paths: Iterable[str | os.PathLike[str]]) -> int:
 
 
 def _files(path: Path) -> Iterator[str]:
-    if path.is_file():
+    if not path.is_dir():
         yield str(path)
         return
     for folder, _, names in os.walk(path):
@@ -59,32 +65,45 @@ def _files(path: Path) -> Iterator[str]:
             yield os.path.join(folder, name)
 
 
-def program_files() -> list[Path]:
-    """Where the code the bot runs lies: Python with its libraries (torch alone is ~1 GB of
-    files), the system libraries and ffmpeg."""
-    paths = sysconfig.get_paths()
-    candidates = [Path(paths[key]) for key in ("stdlib", "platstdlib", "purelib", "platlib") if paths.get(key)]
-    for arch in (sysconfig.get_config_var("MULTIARCH"), f"{platform.machine()}-linux-gnu"):
-        if arch:
-            candidates += [Path("/usr/lib") / arch, Path("/lib") / arch]
+def files_in_use() -> list[str]:
+    """The files this process has read to run: those it maps (libraries, mapped models) and the
+    code of every module it has imported."""
+    files: set[str] = set()
+    try:
+        with open("/proc/self/maps", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                fields = line.split(maxsplit=5)      # address perms offset device inode path
+                if len(fields) == 6 and fields[5].startswith("/"):
+                    files.add(fields[5].rstrip("\n").removesuffix(" (deleted)"))
+    except OSError:
+        pass
+    for module in list(sys.modules.values()):
+        for name in ("__file__", "__cached__"):
+            try:
+                path = getattr(module, name, None)
+            except Exception:  # noqa: BLE001 — a lazy module may fail on any attribute
+                continue
+            if isinstance(path, str) and os.path.isabs(path):
+                files.add(path)
+    return sorted(files)
+
+
+@functools.lru_cache(maxsize=1)
+def ffmpeg_files() -> tuple[str, ...]:
+    """ffmpeg and ffprobe with the libraries they load: one run leaves ~70 MB of them cached."""
+    files: list[str] = []
     for tool in ("ffmpeg", "ffprobe"):
-        found = shutil.which(tool)
-        if found:
-            candidates.append(Path(found))
-    return outermost(candidates)
-
-
-def outermost(paths: Iterable[Path]) -> list[Path]:
-    """The paths that exist, each once, without those inside another one of them."""
-    found: list[Path] = []
-    for path in paths:
-        try:
-            real = path.resolve()
-        except OSError:
+        path = shutil.which(tool)
+        if not path:
             continue
-        if real.exists() and real not in found:
-            found.append(real)
-    return [p for p in found if not any(other in p.parents for other in found)]
+        files.append(path)
+        try:
+            listing = subprocess.run(["ldd", path], capture_output=True, text=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        # "\tlibavcodec.so.61 => /lib/x86_64-linux-gnu/libavcodec.so.61 (0x7f...)"
+        files += [word for line in listing.splitlines() for word in line.split() if word.startswith("/")]
+    return tuple(dict.fromkeys(files))
 
 
 def container_memory_mb() -> int:

@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import mmap
 import os
+import shutil
 import sys
 import types
 from pathlib import Path
@@ -83,20 +84,26 @@ def test_missing_paths_are_skipped(tmp_path: Path) -> None:
     assert filecache.drop([tmp_path / "nothing here", tmp_path / "nor.bin"]) == 0
 
 
-def test_outermost_paths_only(tmp_path: Path) -> None:
-    (tmp_path / "lib" / "site-packages").mkdir(parents=True)
-    paths = [tmp_path / "lib" / "site-packages", tmp_path / "lib", tmp_path / "lib", tmp_path / "missing"]
-    assert filecache.outermost(paths) == [(tmp_path / "lib").resolve()]
-
-
-def test_program_files_cover_the_python_libraries() -> None:
+def test_files_in_use_are_the_code_and_the_mapped_files_of_this_process(tmp_path: Path) -> None:
     import aiogram
     import numpy
 
-    roots = filecache.program_files()
-    for package in (numpy, aiogram, os):
-        location = Path(package.__file__).resolve()
-        assert any(root in location.parents for root in roots), (location, roots)
+    model = write_file(tmp_path / "mapped.bin", 1)
+    with open(model, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ):
+        used = filecache.files_in_use()
+    assert str(model) in used                                       # a mapped file
+    assert numpy.__file__ in used and aiogram.__file__ in used      # imported code
+    assert any(".so" in Path(f).name for f in used)                 # the libraries it runs on
+    assert all(os.path.isabs(f) for f in used)
+
+
+def test_ffmpeg_comes_with_its_libraries() -> None:
+    files = filecache.ffmpeg_files()
+    if not shutil.which("ffmpeg"):
+        pytest.skip("no ffmpeg here")
+    assert files[0] == shutil.which("ffmpeg")
+    assert any("libavcodec" in Path(f).name for f in files), files
+    assert all(Path(f).is_file() for f in files)
 
 
 def test_whisper_files_leave_the_cache_once_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
