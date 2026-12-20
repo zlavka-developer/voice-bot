@@ -18,6 +18,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import filecache
+
 log = logging.getLogger(__name__)
 
 ACUTE = "\u0301"
@@ -68,6 +70,7 @@ class Accentuator:
             # tiny_mode: 0.6 GB of RAM instead of 1.4 GB; measured stress accuracy is the same.
             model.load(omograph_model_size="turbo3.1", use_dictionary=True, tiny_mode=True,
                        workdir=str(self.workdir))
+            filecache.drop([self.workdir])      # loaded: the files' copy in the kernel's cache is not needed
             self._model = model
         return self._model
 

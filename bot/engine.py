@@ -6,8 +6,11 @@
 * The models are downloaded from Hugging Face on first start into ``models_dir``.
 * All jobs go through one worker process, one at a time (CPU-bound anyway); a text is split
   into sentence-sized units that are generated one after another.
-* When idle for ``idle_unload_seconds`` the worker is stopped to free ~5 GB of RAM;
-  the next request starts it again (takes ~10-30 s to load the models).
+* When idle for ``idle_unload_seconds`` the worker is stopped to free its ~4 GB of RAM, and
+  the files it has read (models, libraries) are dropped from the kernel's cache: that copy is
+  another ~3 GB, which the container is billed for until the kernel needs the room — on
+  Railway 8-14 hours (see ``filecache``). The next request starts the worker again (takes
+  ~25 s to load the models from disk).
 """
 
 from __future__ import annotations
@@ -30,7 +33,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from . import presets, tts_worker
+from . import filecache, presets, tts_worker
 from .normalize import normalize
 from .pauses import PauseSettings, split_units
 
@@ -50,6 +53,8 @@ MODEL_REPOS = (WHISPER_REPO, VOCODER_REPO, ALIGNER_REPO, SEPARATOR_REPO, TTS_REP
 OBSOLETE_MODEL_DIRS = ("xtts_v2", "qwen3-tts-0.6b", "htdemucs")   # models no longer used
 READY_MARKER = ".download-complete"
 WORKER_MEMORY_SHARE = 0.9      # of the container's memory the worker may hold before it is restarted
+IDLE_CHECK_SECONDS = 30        # how often the idle watchdog looks
+WORKER_STOP_SECONDS = 120      # how long an idle worker is given to exit
 
 ProgressCallback = Callable[[int, int], Awaitable[None]]
 
@@ -125,6 +130,7 @@ class VoiceEngine:
         self.threads = threads or effective_cpus()
         self.batch_size = max(1, batch_size)       # units per worker call = how often progress is reported
         self.idle_unload_seconds = idle_unload_seconds
+        self.idle_check_seconds = IDLE_CHECK_SECONDS
         self.steps = steps
         self.precision = precision
         self.speed = speed
@@ -169,11 +175,13 @@ class VoiceEngine:
         return all((self._dir(repo) / READY_MARKER).is_file() for repo in MODEL_REPOS)
 
     async def _prepare(self) -> None:
-        if self.model_ready():
-            return
-        log.info("Downloading models (~5 GB) into %s …", self.models_dir)
-        await asyncio.to_thread(self._download_models)
-        log.info("Models downloaded")
+        if not self.model_ready():
+            log.info("Downloading models (~5 GB) into %s …", self.models_dir)
+            await asyncio.to_thread(self._download_models)
+            log.info("Models downloaded")
+        # The libraries read at start-up (and the models, if they were just downloaded) stay in
+        # the kernel's cache, and the container is billed for it.
+        await self.drop_file_cache()
 
     def _download_models(self) -> None:
         from huggingface_hub import snapshot_download
@@ -254,6 +262,36 @@ class VoiceEngine:
             self._executor.shutdown(wait=False, cancel_futures=True)
             self._executor = None
 
+    async def _unload(self) -> None:
+        """Stop the idle worker, wait until it is gone, then drop the files it read from the
+        kernel's cache: the models and libraries, ~3 GB, would otherwise stay in the bill for
+        hours. A request that comes meanwhile waits for the worker to exit, then starts a new one."""
+        async with self._lock:
+            executor, self._executor = self._executor, None
+            if executor is None:
+                return
+            log.info("Stopping TTS worker")
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(executor.shutdown, True, cancel_futures=True), WORKER_STOP_SECONDS
+                )
+            except asyncio.TimeoutError:
+                log.warning("TTS worker did not exit in %d s", WORKER_STOP_SECONDS)
+        await self.drop_file_cache()
+
+    async def drop_file_cache(self) -> None:
+        """Drop the models and the program's libraries from the kernel's cache (see ``filecache``).
+        Never fails: the bot works the same without it, it only costs more."""
+        try:
+            before = filecache.container_memory_mb()
+            dropped = await asyncio.to_thread(filecache.drop, [self.models_dir, *filecache.program_files()])
+            after = filecache.container_memory_mb()
+        except Exception:  # noqa: BLE001
+            log.exception("Could not drop the file cache")
+            return
+        memory = f": container memory {before} MB -> {after} MB" if before >= 0 and after >= 0 else ""
+        log.info("Dropped %d MB of models and libraries from the file cache%s", dropped // 2**20, memory)
+
     async def _restart_worker(self) -> None:
         """Stop the worker and wait until it is gone: two copies of the models do not fit in
         memory. The next call starts a new one."""
@@ -277,11 +315,14 @@ class VoiceEngine:
 
     async def _idle_watchdog(self) -> None:
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(self.idle_check_seconds)
             idle = time.monotonic() - self._last_used
             if self._executor is not None and not self._lock.locked() and idle > self.idle_unload_seconds:
                 log.info("Idle for %.0f s — unloading the model to free memory", idle)
-                self._shutdown_worker()
+                try:
+                    await self._unload()
+                except Exception:  # noqa: BLE001 — keep watching; the next round tries again
+                    log.exception("Could not unload the model")
 
     async def _call(self, fn: Callable[..., Any], *args: Any) -> Any:
         loop = asyncio.get_running_loop()

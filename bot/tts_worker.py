@@ -8,7 +8,9 @@ Apache-2.0) on CPU, plus:
 * RUAccent — marks the stress of every word, which the voice model then follows.
 
 The heavy models live only in this process, so the Telegram bot stays responsive and the
-memory is freed by stopping the worker when nobody has used the bot for a while.
+memory is freed by stopping the worker when nobody has used the bot for a while. Once a model
+is loaded, its files are dropped from the kernel's cache (``filecache``): the copy there is
+not needed any more, and the container is billed for it.
 Nothing heavy is imported at module level: the main process imports this module only to
 reference the functions.
 """
@@ -22,6 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import filecache
 from .align import MAX_EXTRA_LETTERS, MIN_LETTER_RATIO
 
 log = logging.getLogger("tts-worker")
@@ -195,6 +198,7 @@ def init(
     vocoder = Vocos.from_hparams(str(Path(vocos_dir) / "config.yaml"))
     vocoder.load_state_dict(torch.load(str(Path(vocos_dir) / "pytorch_model.bin"), map_location="cpu", weights_only=True))
     _vocoder = vocoder.eval()
+    filecache.drop([model_dir, vocos_dir])
     import gc
 
     gc.collect()
@@ -232,6 +236,7 @@ def _get_whisper() -> Any:
         from faster_whisper import WhisperModel
 
         _whisper = WhisperModel(_whisper_dir, device="cpu", compute_type="int8", cpu_threads=_threads)
+        filecache.drop([_whisper_dir])
     return _whisper
 
 
@@ -266,6 +271,7 @@ def _get_aligner() -> tuple[Any, dict]:
 
         model = Wav2Vec2ForCTC.from_pretrained(_aligner_dir).eval()
         vocab = json.loads((Path(_aligner_dir) / "vocab.json").read_text(encoding="utf-8"))
+        filecache.drop([_aligner_dir])
         _aligner = (model, vocab)
     return _aligner
 
@@ -334,6 +340,7 @@ def _without_background(wav: Any, sr: int) -> tuple[Any, float | None, bool, Any
         return wav, None, False, None
     try:
         model = separate.load(_separator_dir)
+        filecache.drop([_separator_dir])
         voice, background_db = separate.isolate_voice(model, wav, sr)
     except Exception:  # noqa: BLE001 — cloning works without this step
         log.exception("Could not separate the voice from the background")
